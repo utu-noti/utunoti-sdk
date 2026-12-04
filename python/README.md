@@ -4,7 +4,7 @@
 
 ## 安裝與第一次查詢
 
-使用具有倉庫讀取權限的 GitHub 帳號下載 [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl)，在 Python 3.12 以上的虛擬環境中安裝。
+從 GitHub Releases 下載 [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl)，在 Python 3.12 以上的虛擬環境中安裝。
 
 ```sh
 python -m pip install ./utunoti-0.1.0-py3-none-any.whl

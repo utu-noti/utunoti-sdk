@@ -1,6 +1,6 @@
 # UtuNoti PHP SDK
 
-需要 PHP 8.2 以上、Composer、cURL、PDO 及 PDO SQLite 擴充套件。請用有倉庫讀取權限的 GitHub 帳號登入後，[下載 PHP SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip)。
+需要 PHP 8.2 以上、Composer、cURL、PDO 及 PDO SQLite 擴充套件。從 GitHub Releases [下載 PHP SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip)。
 
 ## 安裝
 

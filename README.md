@@ -1,10 +1,10 @@
 # UtuNoti SDK
 
-使用 UtuNoti SDK 接收 YouTube 新片通知、查詢近期影片、管理頻道追蹤及查看額度。到 [UtuNoti SDK 文件](https://utu-noti.com/docs) 建立 SDK 金鑰，並在程式環境中設定服務網址 `UTUNOTI_BASE_URL=https://utu-noti.com` 與 `UTUNOTI_API_KEY`。
+使用 UtuNoti SDK 接收 YouTube 新片通知、查詢近期影片、管理頻道追蹤及查看額度。到 [UtuNoti 會員頁](https://utu-noti.com/dashboard/keys) 建立 SDK 金鑰，並在程式環境中設定服務網址 `UTUNOTI_BASE_URL=https://utu-noti.com` 與 `UTUNOTI_API_KEY`。
 
 ## 下載與安裝
 
-下列發行檔屬於 `v0.1.0`。有倉庫讀取權限的使用者可從 [GitHub Releases](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.1.0) 取得安裝檔與 SHA-256 校驗檔。
+[GitHub Releases v0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.1.0) 提供下列公開發行檔。可用 [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/SHA256SUMS) 核對下載的檔案。
 
 | 語言 | 下載 | 安裝與範例 |
 | --- | --- | --- |
@@ -14,6 +14,12 @@
 | Rust | [Rust 原始碼 ZIP](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) | [Cargo 路徑相依套件](rust/README.md#安裝) |
 | PHP | [Composer 套件 ZIP](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip) | [Composer 套件](php/README.md#安裝) |
 | Java | [Maven 套件 ZIP](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip) | [Maven 套件](java/README.md#安裝) |
+
+如需原始碼，可複製公開倉庫。需要固定版本時，使用 `v0.1.0` 標籤。
+
+```sh
+git clone https://github.com/utu-noti/utunoti-sdk.git
+```
 
 ## 快取與用量
 

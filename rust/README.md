@@ -4,14 +4,14 @@
 
 ## 安裝
 
-下載 [Rust SDK 原始碼 ZIP](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) 並解壓。將應用程式的 `Cargo.toml` 指向含有 SDK `Cargo.toml` 的目錄。
+從 GitHub Releases 下載 [Rust SDK 原始碼 ZIP](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) 並解壓。將應用程式的 `Cargo.toml` 指向含有 SDK `Cargo.toml` 的目錄。
 
 ```toml
 [dependencies]
 utunoti-sdk = { path = "../utunoti-rust-0.1.0" }
 ```
 
-如果已 clone 這個倉庫，可將路徑換成 `../utunoti-sdk/rust`。Cargo 套件名稱是 `utunoti-sdk`，Rust 程式使用 `utunoti_sdk`。
+若已複製 [公開倉庫](https://github.com/utu-noti/utunoti-sdk)，可將路徑換成 `../utunoti-sdk/rust`。Cargo 套件名稱是 `utunoti-sdk`，Rust 程式使用 `utunoti_sdk`。
 
 ## 開始使用
 

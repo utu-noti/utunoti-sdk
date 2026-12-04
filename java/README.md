@@ -1,6 +1,6 @@
 # UtuNoti Java SDK
 
-Java 17 以上與 Maven。請用有倉庫讀取權限的 GitHub 帳號登入後，[下載 Java SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip)。
+需要 Java 17 以上與 Maven。從 GitHub Releases [下載 Java SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip)。
 
 ## 安裝
 

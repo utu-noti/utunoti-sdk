@@ -4,12 +4,13 @@
 
 ## 安裝
 
-使用有此倉庫讀取權限的 GitHub 憑證。請在你的 Go 專案目錄設定私有模組路徑並安裝版本。
+在你的 Go 專案目錄執行下列指令，從公開倉庫安裝模組。
 
 ```sh
-export GOPRIVATE=github.com/utu-noti/utunoti-sdk
 go get github.com/utu-noti/utunoti-sdk/go@v0.1.0
 ```
+
+這個版本對應倉庫標籤 `go/v0.1.0`。
 
 從 [Go SDK 下載檔](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-go-0.1.0.zip) 安裝時，先解壓，再於應用程式的 `go.mod` 指向 ZIP 解壓後含有 `go.mod` 的目錄。
 

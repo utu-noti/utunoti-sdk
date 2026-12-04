@@ -4,7 +4,7 @@
 
 ## 安裝與設定
 
-使用具有倉庫讀取權限的 GitHub 帳號下載 [Node.js 套件](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0.tgz)，在應用程式目錄安裝。
+從 GitHub Releases 下載 [Node.js 套件](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0.tgz)，在應用程式目錄安裝。
 
 ```sh
 npm install ./utunoti-0.1.0.tgz
