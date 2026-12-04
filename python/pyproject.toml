@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "utunoti"
+version = "0.1.0"
+description = "Asynchronous UtuNoti SDK and CLI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["aiohttp>=3.12,<4", "platformdirs>=4,<5"]
+
+[project.scripts]
+utunoti = "utunoti.cli:main"
+
+[tool.setuptools.package-data]
+utunoti = ["py.typed"]

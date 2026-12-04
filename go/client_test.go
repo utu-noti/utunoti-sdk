@@ -1,0 +1,280 @@
+package utunoti
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const testChannel = "UC0000000000000000000001"
+const otherChannel = "UC0000000000000000000002"
+
+func jsonResponse(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func testIdentity(w http.ResponseWriter, r *http.Request) {
+	account := "test-account"
+	if r.Header.Get("Authorization") == "Bearer other-test-key" {
+		account = "other-account"
+	}
+	jsonResponse(w, 200, Identity{r.Host, account, "test-stream"})
+}
+
+func testClient(t *testing.T, base, key, directory string, rate float64) *Client {
+	t.Helper()
+	client, err := New(Options{BaseURL: base, APIKey: key, CacheDir: directory, RequestsPerSecond: rate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestPacingAcrossVerifiedClientsAndQueueCancellation(t *testing.T) {
+	var mu sync.Mutex
+	var wire []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		wire = append(wire, time.Now())
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/me":
+			testIdentity(w, r)
+		case "/v1/usage":
+			now := time.Now().UTC()
+			jsonResponse(w, 200, AccountQuota{"public_test", now, now.Add(time.Hour), now, 60, 1, 59})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	first := testClient(t, srv.URL, "first-test-key", t.TempDir(), 0)
+	second := testClient(t, srv.URL, "second-test-key", t.TempDir(), 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if _, err := first.Me(ctx); err != nil {
+		t.Fatal(err)
+	}
+	short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+	if _, err := first.GetAccountQuota(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("short deadline: %v", err)
+	}
+	stop()
+	if _, err := second.Me(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Ignore the interval between distinct keys' initial requests. Before /me,
+	// the SDK cannot determine whether those credentials identify one account.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		client := first
+		if i%2 == 0 {
+			client = second
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if quota, err := client.GetAccountQuota(ctx); err != nil || quota.Remaining != 59 {
+				t.Errorf("quota: %+v %v", quota, err)
+			}
+		}()
+	}
+	wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wire) != 10 {
+		t.Fatalf("wire request count = %d, want 10", len(wire))
+	}
+	for i := 2; i < len(wire); i++ {
+		if elapsed := wire[i].Sub(wire[i-1]); elapsed < 225*time.Millisecond {
+			t.Errorf("request %d arrived after %v", i, elapsed)
+		}
+	}
+}
+
+func TestVideosCacheDedupRevalidationAndAccountScope(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	var seconds atomic.Int64
+	clock := func() time.Time { return now.Add(time.Duration(seconds.Load()) * time.Second) }
+	var count atomic.Int32
+	validators := make(chan string, 10)
+	started, resume := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/me" {
+			testIdentity(w, r)
+			return
+		}
+		validators <- r.Header.Get("If-None-Match")
+		if count.Add(1) == 1 {
+			close(started)
+			<-resume
+		}
+		w.Header().Set("Date", clock().Format(http.TimeFormat))
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("ETag", "\"stable\"")
+		if r.Header.Get("If-None-Match") == "\"stable\"" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("UtuNoti-Data-Expires-At", clock().Add(120*time.Second).Format(time.RFC3339))
+		jsonResponse(w, 200, VideoList{testChannel, []Video{{"example", "Example", now, "https://example.test"}}})
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	first := testClient(t, srv.URL, "first-test-key", dir, 100)
+	first.clock = clock
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if _, err := first.Me(ctx); err != nil {
+		t.Fatal(err)
+	}
+	short, cancelFirst := context.WithCancel(ctx)
+	firstResult := make(chan error, 1)
+	go func() { _, err := first.GetVideos(short, testChannel); firstResult <- err }()
+	<-started
+	waiter := make(chan error, 1)
+	go func() {
+		list, err := first.GetVideos(ctx, testChannel)
+		if err == nil && len(list.Items) != 1 {
+			err = fmt.Errorf("wanted one video, got %d", len(list.Items))
+		}
+		waiter <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		first.videos.mu.Lock()
+		joined := false
+		for _, f := range first.videos.calls {
+			joined = f.waiters == 2
+		}
+		first.videos.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(resume)
+			t.Fatal("another waiter did not join the shared request")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelFirst()
+	close(resume)
+	if err := <-firstResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	if err := <-waiter; err != nil {
+		t.Fatal(err)
+	}
+	assertList := func(client *Client, wantRequests int32) {
+		t.Helper()
+		list, err := client.GetVideos(ctx, testChannel)
+		if err != nil || len(list.Items) != 1 || count.Load() != wantRequests {
+			t.Fatalf("list=%+v err=%v list requests=%d want=%d", list, err, count.Load(), wantRequests)
+		}
+	}
+	assertList(first, 1)
+	second := testClient(t, srv.URL, "rotated-test-key", dir, 100)
+	second.clock = clock
+	assertList(second, 1)
+	seconds.Store(61)
+	assertList(second, 2)
+	assertList(second, 2)
+	seconds.Store(120)
+	assertList(second, 3)
+	third := testClient(t, srv.URL, "other-test-key", dir, 100)
+	third.clock = clock
+	assertList(third, 4)
+
+	for i, expected := range []string{"", "\"stable\"", "", ""} {
+		if got := <-validators; got != expected {
+			t.Fatalf("request %d validator = %q, want %q", i, got, expected)
+		}
+	}
+}
+
+func TestRefreshPendingAndAccountRetryAt(t *testing.T) {
+	var videoCalls atomic.Int32
+	retry := time.Now().UTC().Add(30 * time.Second).Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			testIdentity(w, r)
+		case "/v1/channels/" + testChannel + "/videos":
+			videoCalls.Add(1)
+			w.Header().Set("Retry-After", "1")
+			jsonResponse(w, 202, map[string]any{"code": "LIST_REFRESH_PENDING", "retry_at": retry})
+		case "/v1/channels/" + otherChannel + "/videos":
+			videoCalls.Add(1)
+			jsonResponse(w, 403, map[string]any{"code": "LIST_RATE_LIMIT", "retry_at": retry})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	client := testClient(t, srv.URL, "first-test-key", t.TempDir(), 100)
+	second := testClient(t, srv.URL, "rotated-test-key", t.TempDir(), 100)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := client.GetVideos(ctx, testChannel)
+	var pending *RefreshPending
+	if !errors.As(err, &pending) || !pending.RetryAt.Equal(retry) {
+		t.Fatalf("pending result: %v", err)
+	}
+	for _, client := range []*Client{client, second} {
+		_, err := client.GetVideos(ctx, otherChannel)
+		var rejected *Error
+		if !errors.As(err, &rejected) || rejected.Code != "LIST_RATE_LIMIT" || !rejected.RetryAt.Equal(retry) {
+			t.Fatalf("rate limit: %v", err)
+		}
+	}
+	if got := videoCalls.Load(); got != 2 {
+		t.Fatalf("list requests = %d, want 2", got)
+	}
+}
+
+func TestRedirectAndMutationAreNeverReplayed(t *testing.T) {
+	var redirects, mutations atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirects.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			testIdentity(w, r)
+		case "/v1/usage", "/v1/ws":
+			http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+		case "/v1/subscriptions":
+			mutations.Add(1)
+			jsonResponse(w, 503, map[string]string{"code": "SERVICE_UNAVAILABLE"})
+		}
+	}))
+	defer srv.Close()
+	client := testClient(t, srv.URL, "first-test-key", t.TempDir(), 100)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, httpErr := client.GetAccountQuota(ctx)
+	wsErr := client.Watch(ctx, func(context.Context, Event) error { return nil })
+	for _, err := range []error{httpErr, wsErr} {
+		var issue *Error
+		if !errors.As(err, &issue) || issue.Code != "REDIRECT_BLOCKED" || issue.Status != 307 {
+			t.Errorf("redirect = %v", err)
+		}
+	}
+	_, err := client.Follow(ctx, testChannel)
+	var issue *Error
+	if !errors.As(err, &issue) || issue.Status != 503 || mutations.Load() != 1 || redirects.Load() != 0 {
+		t.Fatalf("mutation error %v, mutation requests %d, redirected requests %d", err, mutations.Load(), redirects.Load())
+	}
+}

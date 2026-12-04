@@ -1,0 +1,22 @@
+{
+  "name": "utunoti/sdk",
+  "description": "UtuNoti API and notification client for PHP",
+  "type": "library",
+  "require": {
+    "php": "^8.2",
+    "ext-curl": "*",
+    "ext-pdo": "*",
+    "ext-pdo_sqlite": "*",
+    "phrity/websocket": "^4.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "UtuNoti\\": "src/"
+    }
+  },
+  "archive": {
+    "exclude": [
+      "/vendor"
+    ]
+  }
+}

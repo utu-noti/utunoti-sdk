@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { UtuNotiError } from "utunoti";
+import { Pacer } from "../dist/scheduling.js";
+import { cache, channelId, fixture, identity, quota, send, subscription, videoList } from "./fixtures.mjs";
+
+test("paces REST through two verified clients and rejects an expired queue entry before sending", async (t) => {
+  const sentAt = [];
+  let received = 0;
+  const run = Pacer.prototype.run;
+  // Timestamp dispatch so delayed socket callbacks do not change the observed pacing.
+  t.mock.method(Pacer.prototype, "run", function (interval, signal, expires, send) {
+    return run.call(this, interval, signal, expires, () => {
+      sentAt.push(performance.now());
+      return send();
+    });
+  });
+  const service = await fixture(t, (req, res) => {
+    received++;
+    if (req.url === "/v1/channels/resolve") {
+      send(res, 200, subscription);
+      return;
+    }
+    return false;
+  });
+  const first = service.client({ requestsPerSecond: 4 });
+  const second = service.client({ requestsPerSecond: 12, apiKey: "second-local-key" });
+  assert.deepEqual(await first.me(), identity);
+  await second.me();
+  const results = await Promise.allSettled([
+    first.getAccountQuota(), second.listSubscriptions(),
+    first.resolveChannel("@example"),
+    second.getAccountQuota(), first.listSubscriptions(),
+  ]);
+  // Timeout cancellation is exercised with a third client below and its own operation deadline.
+  assert.ok(results.every(({ status }) => status === "fulfilled"));
+  assert.deepEqual(results[0].value, quota);
+  const measured = sentAt.slice(2);
+  assert.equal(measured.length, 5);
+  assert.ok(measured.slice(1).every((ms, index) => ms - measured[index] >= 235), JSON.stringify(sentAt));
+
+  const short = service.client({ requestsPerSecond: 4, timeoutMs: 60, apiKey: "short-test-key" });
+  await short.me();
+  const started = received;
+  await assert.rejects(short.getAccountQuota(), { code: "TIMEOUT" });
+  await delay(300);
+  assert.equal(received, started);
+});
+
+test("pacing includes auth retry and mutations are attempted once", async (t) => {
+  let auth = 0;
+  let authStart;
+  let mutation = 0;
+  const service = await fixture(t, (req, res) => {
+    if (req.url === "/v1/me" && ++auth === 1) {
+      authStart = performance.now();
+      send(res, 503, { code: "SERVICE_UNAVAILABLE" }, { "retry-after": "1" });
+      return;
+    }
+    if (req.url === "/v1/me") assert.ok(performance.now() - authStart >= 980);
+    if (req.method === "POST") {
+      mutation++;
+      send(res, 503, { code: "SERVICE_UNAVAILABLE" }, { "retry-after": "0" });
+      return;
+    }
+    return false;
+  });
+  const client = service.client();
+  await assert.rejects(client.subscribe(channelId), { status: 503, code: "SERVICE_UNAVAILABLE" });
+  assert.equal(auth, 2);
+  assert.equal(mutation, 1);
+});
+
+test("validates, coalesces and persists cached lists per account and revalidates with ETag", async (t) => {
+  const validators = [];
+  const service = await fixture(t, (req, res) => {
+    if (req.url === "/v1/me" && req.headers.authorization === "Bearer other-local-key") {
+      send(res, 200, { ...identity, account_id: "other-account" });
+      return;
+    }
+    if (!req.url.endsWith("/videos")) return false;
+    validators.push(req.headers["if-none-match"]);
+    if (validators.length === 1) {
+      send(res, 200, videoList, cache(0));
+    } else if (validators.length === 2) {
+      send(res, 304, undefined, { "cache-control": "private, max-age=60", etag: 'W/"cache-v1"' });
+    } else {
+      send(res, 200, videoList, cache(60));
+    }
+  });
+  const client = service.client();
+  assert.deepEqual(await Promise.all(Array.from({ length: 8 }, () => client.getVideos(channelId))),
+    Array.from({ length: 8 }, () => videoList));
+  assert.deepEqual(validators, [undefined]);
+  assert.deepEqual(await client.getVideos(channelId), videoList);
+  assert.deepEqual(validators, [undefined, '"cache-v1"']);
+  await client.close();
+
+  const restarted = service.client({ apiKey: "rotated-local-key" });
+  assert.deepEqual(await restarted.getVideos(channelId), videoList);
+  assert.equal(validators.length, 2);
+  const other = service.client({ apiKey: "other-local-key" });
+  assert.deepEqual(await other.getVideos(channelId), videoList);
+  assert.deepEqual(validators, [undefined, '"cache-v1"', undefined]);
+});
+
+test("fetches unconditionally when a hard expiry makes a 304 unusable", async (t) => {
+  const validators = [];
+  const service = await fixture(t, (req, res) => {
+    if (!req.url.endsWith("/videos")) return false;
+    validators.push(req.headers["if-none-match"]);
+    if (validators.length === 1) send(res, 200, videoList, cache(0, 250));
+    else if (validators.length === 2) setTimeout(() => send(res, 304, undefined, cache(60)), 300);
+    else send(res, 200, videoList, cache(60));
+  });
+  const client = service.client();
+  await client.getVideos(channelId);
+  assert.deepEqual(await client.getVideos(channelId), videoList);
+  assert.deepEqual(validators, [undefined, '"cache-v1"', undefined]);
+});
+
+test("returns a typed pending result and honors the later of both retry hints", async (t) => {
+  let hits = 0;
+  const retry_at = new Date(Date.now() + 30_000).toISOString();
+  const service = await fixture(t, (req, res) => {
+    if (!req.url.endsWith("/videos")) return false;
+    hits++;
+    send(res, 202, { code: "LIST_REFRESH_PENDING", retry_at }, { "retry-after": "1" });
+  });
+  const client = service.client({ timeoutMs: 5000 });
+  assert.deepEqual(await client.getVideos(channelId), { code: "LIST_REFRESH_PENDING", retry_at });
+  assert.equal(hits, 1);
+});
+
+test("canceling a shared waiter leaves the other video request able to finish", async (t) => {
+  let hits = 0;
+  let started;
+  const receiving = new Promise((resolve) => { started = resolve; });
+  const service = await fixture(t, (req, res) => {
+    if (!req.url.endsWith("/videos")) return false;
+    hits++;
+    started();
+    setTimeout(() => send(res, 200, videoList, cache(60)), 100);
+  });
+  const client = service.client();
+  const controller = new AbortController();
+  const reason = new Error("only one waiter left");
+  const rejected = assert.rejects(client.getVideos(channelId, { signal: controller.signal }), (error) => error === reason);
+  const surviving = client.getVideos(channelId);
+  await receiving;
+  controller.abort(reason);
+  await rejected;
+  assert.deepEqual(await surviving, videoList);
+  assert.equal(hits, 1);
+});
+
+test("blocks redirects and credentials echoed by the API", async (t) => {
+  let leaks = 0;
+  const destination = await fixture(t, (_req, res) => {
+    leaks++;
+    send(res, 403);
+  });
+  const source = await fixture(t, (req, res) => {
+    if (req.url === "/v1/usage") send(res, 307, undefined, { location: destination.url });
+    else send(res, 200, { ...identity, account_id: "local-sdk-key" });
+  });
+  const client = source.client();
+  await assert.rejects(client.me(), { code: "PROTOCOL_ERROR", status: 200 });
+  assert.equal(leaks, 0);
+
+  const redirector = await fixture(t, (req, res) => {
+    if (req.url !== "/v1/usage") return false;
+    send(res, 307, undefined, { location: destination.url });
+  });
+  await assert.rejects(redirector.client().getAccountQuota(), (error) => error instanceof UtuNotiError &&
+    error.code === "REDIRECT_BLOCKED" && error.status === 307);
+  assert.equal(leaks, 0);
+});
+
+test("shares the list quota retry threshold across verified clients", async (t) => {
+  let requests = 0;
+  const retry_at = new Date(Date.now() + 60_000).toISOString();
+  const service = await fixture(t, (req, res) => {
+    if (!req.url.endsWith("/videos")) return false;
+    requests++;
+    send(res, 403, { code: "LIST_RATE_LIMIT", retry_at });
+  });
+  const first = service.client({ timeoutMs: 1500 });
+  const second = service.client({ timeoutMs: 1500, apiKey: "alternate-local-key" });
+  await Promise.all([first.me(), second.me()]);
+  for (const client of [first, second]) {
+    await assert.rejects(client.getVideos(channelId), { status: 403, code: "LIST_RATE_LIMIT", retry_at });
+  }
+  assert.equal(requests, 1);
+  assert.deepEqual(await second.getAccountQuota(), quota);
+});

@@ -1,0 +1,22 @@
+{
+  "name": "utunoti",
+  "version": "0.1.0",
+  "description": "UtuNoti Node.js SDK for recent videos, subscriptions, quota, and notifications",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "files": ["dist", "examples"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "smoke": "node examples/smoke.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": { "ws": "^8.23.1" },
+  "devDependencies": { "@types/node": "^22.0.0", "@types/ws": "^8.18.2", "typescript": "~5.9.3" }
+}

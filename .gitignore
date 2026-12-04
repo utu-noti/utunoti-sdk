@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+.venv/
+node_modules/
+vendor/
+target/
+build/
+dist/
+*.egg-info/
+.utunoti-cache/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal

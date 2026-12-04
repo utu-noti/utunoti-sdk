@@ -1,0 +1,166 @@
+export interface Identity {
+  readonly environment_id: string;
+  readonly account_id: string;
+  readonly notification_stream_id: string;
+}
+
+export interface Channel {
+  readonly channel_id: string;
+  readonly title: string;
+}
+
+export interface Subscription extends Channel {
+  readonly subscribed_at: string;
+}
+
+export interface AccountQuota {
+  readonly phase: string;
+  readonly window_start: string;
+  readonly reset_at: string;
+  readonly observed_at: string;
+  readonly limit: number;
+  readonly used: number;
+  readonly remaining: number;
+}
+
+export interface Video {
+  readonly video_id: string;
+  readonly title: string;
+  readonly published_at: string;
+  readonly url: string;
+}
+
+export interface VideoList {
+  readonly channel_id: string;
+  readonly items: readonly Video[];
+}
+
+export interface RefreshPending {
+  readonly code: "LIST_REFRESH_PENDING";
+  readonly retry_at: string;
+}
+
+interface EventBase {
+  readonly event_id: string;
+  readonly channel_id: string;
+  readonly observed_at: string;
+}
+
+export interface VideoEvent extends EventBase {
+  readonly type: "video.published" | "video.updated";
+  readonly video_id: string;
+  readonly published_at: string;
+}
+
+export interface ListChangedEvent extends EventBase {
+  readonly type: "channel.list_changed";
+  readonly list_version: string;
+}
+
+export type NotificationEvent = VideoEvent | ListChangedEvent;
+export type JsonObject = Record<string, unknown>;
+export function validChannelId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 24 && /^UC[A-Za-z0-9_-]{22}$/.test(value);
+}
+
+export function object(value: unknown): JsonObject {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TypeError("Expected an object");
+  }
+  return value as JsonObject;
+}
+
+export function field(body: JsonObject, key: string, allowEmpty = false): string {
+  const value = body[key];
+  if (typeof value !== "string" || (!allowEmpty && !value)) throw new TypeError(key);
+  return value;
+}
+
+export function items(body: JsonObject): JsonObject[] {
+  if (!Array.isArray(body.items)) throw new TypeError("items");
+  return body.items.map(object);
+}
+
+export function utcTimestamp(value: unknown): number | undefined {
+  if (typeof value !== "string" ||
+      !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:Z|\+00:00)$/i.test(value)) {
+    return;
+  }
+  const epoch = Date.parse(value);
+  if (!Number.isFinite(epoch) || new Date(epoch).toISOString().slice(0, 10) !== value.slice(0, 10)) return;
+  return epoch;
+}
+
+function utcField(body: JsonObject, key: string): string {
+  const value = field(body, key);
+  if (utcTimestamp(value) === undefined) throw new TypeError(key);
+  return value;
+}
+
+function count(body: JsonObject, key: string): number {
+  const value = body[key];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new TypeError(key);
+  return value;
+}
+
+export function identity(body: JsonObject): Identity {
+  return {
+    environment_id: field(body, "environment_id"),
+    account_id: field(body, "account_id"),
+    notification_stream_id: field(body, "notification_stream_id"),
+  };
+}
+
+export function channel(body: JsonObject): Channel {
+  const channel_id = field(body, "channel_id");
+  if (!validChannelId(channel_id)) throw new TypeError("channel_id");
+  return { channel_id, title: field(body, "title", true) || channel_id };
+}
+
+export function subscription(body: JsonObject): Subscription {
+  return { ...channel(body), subscribed_at: utcField(body, "subscribed_at") };
+}
+
+export function quota(body: JsonObject): AccountQuota {
+  return {
+    phase: field(body, "phase"),
+    window_start: utcField(body, "window_start"),
+    reset_at: utcField(body, "reset_at"),
+    observed_at: utcField(body, "observed_at"),
+    limit: count(body, "limit"),
+    used: count(body, "used"),
+    remaining: count(body, "remaining"),
+  };
+}
+
+export function videos(body: JsonObject, channelId: string): VideoList {
+  if (field(body, "channel_id") !== channelId) throw new TypeError("channel_id");
+  return {
+    channel_id: channelId,
+    items: items(body).map((video) => ({
+      video_id: field(video, "video_id"),
+      title: field(video, "title", true),
+      published_at: utcField(video, "published_at"),
+      url: field(video, "url"),
+    })),
+  };
+}
+
+export function event(body: JsonObject): NotificationEvent {
+  const type = field(body, "type");
+  const base = {
+    event_id: field(body, "event_id"),
+    channel_id: field(body, "channel_id"),
+    observed_at: utcField(body, "observed_at"),
+  };
+  if (!validChannelId(base.channel_id)) throw new TypeError("channel_id");
+  switch (type) {
+    case "video.published":
+    case "video.updated":
+      return { ...base, type, video_id: field(body, "video_id"), published_at: utcField(body, "published_at") };
+    case "channel.list_changed":
+      return { ...base, type, list_version: field(body, "list_version") };
+    default:
+      throw new TypeError("type");
+  }
+}

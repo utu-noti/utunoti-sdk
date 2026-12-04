@@ -1,0 +1,22 @@
+package com.utunoti.sdk;
+
+import java.time.Instant;
+import java.util.List;
+
+public final class Models {
+    private Models() {}
+
+    public record Identity(String environmentId, String accountId, String notificationStreamId) {}
+    public record Channel(String channelId, String title) {}
+    public record Subscription(String channelId, String title, Instant subscribedAt) {}
+    public record AccountQuota(String phase, Instant windowStart, Instant resetAt, Instant observedAt,
+                               long limit, long used, long remaining) {}
+    public record Video(String videoId, String title, Instant publishedAt, String url) {}
+    public record VideoList(String channelId, List<Video> items) {
+        public VideoList {
+            items = List.copyOf(items);
+        }
+    }
+    public record Event(String eventId, String type, String channelId, Instant observedAt,
+                        String videoId, Instant publishedAt, String listVersion) {}
+}
