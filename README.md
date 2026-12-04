@@ -21,6 +21,11 @@
 git clone https://github.com/utu-noti/utunoti-sdk.git
 ```
 
+## 官網實作教學
+
+- [用 Python SDK 接收 YouTube 新片通知](https://utu-noti.com/docs/python-quickstart?lang=zh-Hant)
+- [用 MCP 讓 AI Agent 查詢追蹤頻道](https://utu-noti.com/docs/mcp-followed-channels?lang=zh-Hant)
+
 ## 快取與用量
 
 有效的本機快取可直接讀取。SDK 會控制送往服務的請求頻率。透過 SDK 查詢剩餘額度，不扣取表次數。通知程式可以在連線中斷後重連並補收保留期間內的事件。

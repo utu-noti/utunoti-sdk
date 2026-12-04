@@ -2,6 +2,8 @@
 
 需要 Python 3.12 以上。用 Google 帳號登入 UtuNoti 網站後，從會員頁申請 UtuNoti API Key。網站登入使用 Google OIDC。SDK 使用綁定服務帳號的 UtuNoti API Key。
 
+[官網 Python 新片通知教學](https://utu-noti.com/docs/python-quickstart?lang=zh-Hant) 包含安裝、建立金鑰、追蹤頻道與收聽第一則通知。
+
 ## 安裝與第一次查詢
 
 從 GitHub Releases 下載 [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl)，在 Python 3.12 以上的虛擬環境中安裝。
