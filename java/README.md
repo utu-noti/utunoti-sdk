@@ -1,13 +1,13 @@
 # utu-noti Java SDK
 
-Requires Java 17 or later and Maven. [Download the Java SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip) from GitHub Releases.
+Requires Java 17 or later and Maven. [Download the Java SDK 0.1.1](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-java-0.1.1.zip) from GitHub Releases.
 
 ## Install
 
-Extract the archive and open the `utunoti-java-0.1.0` directory. Install the included JAR and POM into your local Maven repository. Maven uses the POM to resolve dependencies.
+Extract the archive and open the `utunoti-java-0.1.1` directory. Install the included JAR and POM into your local Maven repository. Maven uses the POM to resolve dependencies.
 
 ```sh
-mvn install:install-file -Dfile=utunoti-sdk-0.1.0.jar -DpomFile=utunoti-sdk-0.1.0.pom
+mvn install:install-file -Dfile=utunoti-sdk-0.1.1.jar -DpomFile=utunoti-sdk-0.1.1.pom
 ```
 
 Add this dependency to your application's `pom.xml`.
@@ -16,7 +16,7 @@ Add this dependency to your application's `pom.xml`.
 <dependency>
   <groupId>com.utunoti</groupId>
   <artifactId>utunoti-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
 </dependency>
 ```
 

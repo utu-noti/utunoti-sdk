@@ -1,21 +1,21 @@
 # utu-noti PHP SDK
 
-Requires PHP 8.2 or later, Composer, and the cURL, PDO, and PDO SQLite extensions. [Download the PHP SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip) from GitHub Releases.
+Requires PHP 8.2 or later, Composer, and the cURL, PDO, and PDO SQLite extensions. [Download the PHP SDK 0.1.1](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-php-0.1.1.zip) from GitHub Releases.
 
 ## Install
 
-Extract the archive, open the `utunoti-php-0.1.0` directory, and run `composer install`. Load `vendor/autoload.php` from that directory in your application. When installing from source, run the same command in `php/`.
+Extract the archive, open the `utunoti-php-0.1.1` directory, and run `composer install`. Load `vendor/autoload.php` from that directory in your application. When installing from source, run the same command in `php/`.
 
-If Composer already manages your application, extract the SDK to `packages/utunoti-php-0.1.0` in your application and merge these settings into its `composer.json`.
+If Composer already manages your application, extract the SDK to `packages/utunoti-php-0.1.1` in your application and merge these settings into its `composer.json`.
 
 ```json
 {
   "repositories": [
     {
       "type": "path",
-      "url": "packages/utunoti-php-0.1.0",
+      "url": "packages/utunoti-php-0.1.1",
       "options": {
-        "versions": {"utunoti/sdk": "0.1.0"},
+        "versions": {"utunoti/sdk": "0.1.1"},
         "symlink": false
       }
     }
@@ -23,7 +23,7 @@ If Composer already manages your application, extract the SDK to `packages/utuno
 }
 ```
 
-Run `composer require utunoti/sdk:0.1.0` to install it. Your application can load `UtuNoti\Client` through its existing Composer autoloader.
+Run `composer require utunoti/sdk:0.1.1` to install it. Your application can load `UtuNoti\Client` through its existing Composer autoloader.
 
 ## Get started
 

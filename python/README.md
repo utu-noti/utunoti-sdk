@@ -6,10 +6,10 @@ The [Python quickstart](https://utu-noti.com/docs/python-quickstart?lang=en) cov
 
 ## Install and make your first request
 
-Download the [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl) from GitHub Releases and install it in a Python 3.12 or newer virtual environment.
+Download the [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-0.1.1-py3-none-any.whl) from GitHub Releases and install it in a Python 3.12 or newer virtual environment.
 
 ```sh
-python -m pip install ./utunoti-0.1.0-py3-none-any.whl
+python -m pip install ./utunoti-0.1.1-py3-none-any.whl
 utunoti --help
 ```
 

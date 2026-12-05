@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.utunoti</groupId>
   <artifactId>utunoti-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <name>utu-noti Java SDK</name>
   <description>utu-noti API and notification client for Java</description>
   <properties>

@@ -4,10 +4,10 @@ Use a utu-noti API key to retrieve recent videos, manage channel subscriptions, 
 
 ## Install and configure
 
-Download the [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0.tgz) from GitHub Releases and install it from your application's directory.
+Download the [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-0.1.1.tgz) from GitHub Releases and install it from your application's directory.
 
 ```sh
-npm install ./utunoti-0.1.0.tgz
+npm install ./utunoti-0.1.1.tgz
 ```
 
 To build from source, run `npm ci`, `npm test`, and `npm pack` in `typescript/`.

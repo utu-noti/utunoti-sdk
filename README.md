@@ -4,18 +4,18 @@ Use the utu-noti SDK to receive notifications for new YouTube videos, retrieve r
 
 ## Download and install
 
-[GitHub Releases v0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.1.0) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/SHA256SUMS) to verify them.
+[GitHub Releases v0.1.1](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.1.1) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/SHA256SUMS) to verify them.
 
 | Language | Download | Installation and examples |
 | --- | --- | --- |
-| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl) | [Python package and CLI](python/README.md#install-and-make-your-first-request) |
-| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0.tgz) | [Node.js package](typescript/README.md#install-and-configure) |
-| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-go-0.1.0.zip) | [Go module and go get](go/README.md#install) |
-| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) | [Cargo path dependency](rust/README.md#install) |
-| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip) | [Composer package](php/README.md#install) |
-| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip) | [Maven package](java/README.md#install) |
+| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-0.1.1-py3-none-any.whl) | [Python package and CLI](python/README.md#install-and-make-your-first-request) |
+| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-0.1.1.tgz) | [Node.js package](typescript/README.md#install-and-configure) |
+| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-go-0.1.1.zip) | [Go module and go get](go/README.md#install) |
+| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-rust-0.1.1.zip) | [Cargo path dependency](rust/README.md#install) |
+| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-php-0.1.1.zip) | [Composer package](php/README.md#install) |
+| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-java-0.1.1.zip) | [Maven package](java/README.md#install) |
 
-Clone the public repository to work with the source. Use the `v0.1.0` tag to pin this version.
+Clone the public repository to work with the source. Use the `v0.1.1` tag to pin this version.
 
 ```sh
 git clone https://github.com/utu-noti/utunoti-sdk.git

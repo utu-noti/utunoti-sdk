@@ -4,11 +4,11 @@ For Rust 2024 projects that use Tokio. Use a utu-noti API key to check quota, fo
 
 ## Install
 
-Download the [Rust SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) from GitHub Releases and extract it. Point your application's `Cargo.toml` to the directory that contains the SDK's `Cargo.toml`.
+Download the [Rust SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-rust-0.1.1.zip) from GitHub Releases and extract it. Point your application's `Cargo.toml` to the directory that contains the SDK's `Cargo.toml`.
 
 ```toml
 [dependencies]
-utunoti-sdk = { path = "../utunoti-rust-0.1.0" }
+utunoti-sdk = { path = "../utunoti-rust-0.1.1" }
 ```
 
 If you cloned the [public repository](https://github.com/utu-noti/utunoti-sdk), you can use `../utunoti-sdk/rust` as the path. The Cargo package name is `utunoti-sdk` and the Rust code uses `utunoti_sdk`.

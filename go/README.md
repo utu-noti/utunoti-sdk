@@ -7,17 +7,17 @@ Use Go 1.22 or later to look up your account and video list quota, manage channe
 Run this command from your Go project to install the module from the public repository.
 
 ```sh
-go get github.com/utu-noti/utunoti-sdk/go@v0.1.0
+go get github.com/utu-noti/utunoti-sdk/go@v0.1.1
 ```
 
-This version uses the repository tag `go/v0.1.0`.
+This version uses the repository tag `go/v0.1.1`.
 
-You can also extract the [Go SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-go-0.1.0.zip) and point your application's `go.mod` to the extracted directory that contains the SDK's `go.mod`.
+You can also extract the [Go SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-go-0.1.1.zip) and point your application's `go.mod` to the extracted directory that contains the SDK's `go.mod`.
 
 ```go
-require github.com/utu-noti/utunoti-sdk/go v0.1.0
+require github.com/utu-noti/utunoti-sdk/go v0.1.1
 
-replace github.com/utu-noti/utunoti-sdk/go => ../utunoti-go-0.1.0
+replace github.com/utu-noti/utunoti-sdk/go => ../utunoti-go-0.1.1
 ```
 
 Use `import utunoti "github.com/utu-noti/utunoti-sdk/go"` in your code. Run `go test ./...` to test the SDK from source.
