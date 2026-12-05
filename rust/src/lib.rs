@@ -1,4 +1,4 @@
-//! Async Rust SDK for UtuNoti.
+//! Async Rust SDK for utu-noti.
 
 mod error;
 mod flight;
@@ -40,7 +40,7 @@ use crate::transport::{Response, Transport, after, endpoint, jitter, retry_delay
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 
-/// Overrides the UtuNoti environment variables and SDK defaults.
+/// Overrides the utu-noti environment variables and SDK defaults.
 #[derive(Default)]
 pub struct ClientBuilder {
     base_url: Option<String>,

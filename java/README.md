@@ -1,16 +1,16 @@
-# UtuNoti Java SDK
+# utu-noti Java SDK
 
-需要 Java 17 以上與 Maven。從 GitHub Releases [下載 Java SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip)。
+Requires Java 17 or later and Maven. [Download the Java SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-java-0.1.0.zip) from GitHub Releases.
 
-## 安裝
+## Install
 
-解壓後進入 `utunoti-java-0.1.0` 目錄，使用內附的 JAR 和 POM 安裝到本機 Maven 倉庫。Maven 會依 POM 解析 SDK 的相依套件。
+Extract the archive and open the `utunoti-java-0.1.0` directory. Install the included JAR and POM into your local Maven repository. Maven uses the POM to resolve dependencies.
 
 ```sh
 mvn install:install-file -Dfile=utunoti-sdk-0.1.0.jar -DpomFile=utunoti-sdk-0.1.0.pom
 ```
 
-將下列依賴加入應用程式 `pom.xml` 的 `dependencies`。
+Add this dependency to your application's `pom.xml`.
 
 ```xml
 <dependency>
@@ -20,11 +20,11 @@ mvn install:install-file -Dfile=utunoti-sdk-0.1.0.jar -DpomFile=utunoti-sdk-0.1.
 </dependency>
 ```
 
-從原始碼安裝時，可在 `java/` 目錄執行 `mvn install`，一起執行測試並完成本機安裝。
+To test and install the SDK from source, run `mvn install` in `java/`.
 
-## 使用方式
+## Get started
 
-先向 UtuNoti 申請 API Key。SDK 從 `UTUNOTI_API_KEY`、`UTUNOTI_BASE_URL`、`UTUNOTI_CACHE_DIR`、`UTUNOTI_REGISTRATION_URL` 及 `UTUNOTI_REQUESTS_PER_SECOND` 讀取設定。可用 `UtuNotiClient.Options` 覆寫。API 網址接受 HTTPS，開發用的 HTTP 只接受 loopback。
+Create an API key in utu-noti. The SDK reads `UTUNOTI_API_KEY`, `UTUNOTI_BASE_URL`, `UTUNOTI_CACHE_DIR`, `UTUNOTI_REGISTRATION_URL`, and `UTUNOTI_REQUESTS_PER_SECOND`. Override them with `UtuNotiClient.Options`. The API URL uses HTTPS. For local development, HTTP is allowed on loopback only.
 
 ```java
 import com.utunoti.sdk.UtuNotiClient;
@@ -43,15 +43,15 @@ try (var client = new UtuNotiClient()) {
 }
 ```
 
-- 可呼叫 `me()`、`getAccountQuota()`、`resolveChannel()`、`listSubscriptions()`、`follow()`、`unfollow()`、`getVideos()` 及 `watch()`。操作可跨執行緒共用同一個 Client。執行緒中斷會取消本次等待。
-- 預設每秒最多 4 次送出，請求間隔至少 250 毫秒。首次身分驗證、REST、重試與 WebSocket 握手都納入。驗證後，同環境與帳號在同一 JVM 共用節流。等待納入預設 30 秒的單次操作期限。影片查詢遵從 `Retry-After` 和 `retry_at`，最多送出三次。REST 由 Apache HttpClient 5 傳送，WebSocket 使用 JDK HttpClient，兩者都拒絕轉址。
-- 影片快取以環境、帳號及頻道隔離。軟期限到期會使用 `ETag` 重新驗證，硬期限到期會清除本文。相同 Client 的並發取表共用請求。JVM 間共用快取時會用檔案鎖保護寫入。
-- `watch(event -> ...)` 使用 API Key 帳號的通知流。回呼成功後才保存事件 ID、游標與發送 ACK。請用事件 ID 為外部操作去重。列表異動提示會使快取進入待驗證狀態。回放過期會先重建追蹤頻道的近期列表，完成後再處理接續事件。中斷執行 `watch` 的執行緒可停止接收。
-- `UtuNotiException` 保留可判定的 HTTP 狀態、錯誤代碼及可重試時間。服務仍在補查影片時會提供 `RefreshPending`。
+- Use `me()`, `getAccountQuota()`, `resolveChannel()`, `listSubscriptions()`, `follow()`, `unfollow()`, `getVideos()`, and `watch()`. Threads can share a client. Interrupting a thread cancels its current wait.
+- The default rate is 4 requests per second, with at least 250 milliseconds between requests. This includes initial identity verification, REST requests, retries, and WebSocket handshakes. Verified clients in the same JVM share pacing for the same environment and account. Waiting counts toward the default 30-second operation deadline. Video queries honor `Retry-After` and `retry_at` and send at most three requests. REST uses Apache HttpClient 5 and WebSocket uses JDK HttpClient. Both reject redirects.
+- The video cache is scoped to environment, account, and channel. The SDK revalidates with `ETag` after the soft expiration and removes the cached body at the hard expiration. Concurrent video queries on the same client share a request. A file lock protects writes when JVMs share a cache.
+- `watch(event -> ...)` listens to the notification stream for the API key's account. The SDK saves the event ID and cursor and sends an ACK after the callback succeeds. Use the event ID to deduplicate external writes. List change notifications mark the cache for revalidation. If the replay window expires, the SDK rebuilds recent video lists for followed channels before processing subsequent events. Interrupt the listening thread to stop.
+- `UtuNotiException` retains the HTTP status and error code where available and the time when a retry is allowed. When the service is still preparing a video list, it returns `RefreshPending`.
 
-## 本機整合範例
+## Local integration example
 
-啟動專案的本機測試服務並設定下列變數。範例會查額度、解析頻道、追蹤、並發讀取、查近期影片，最後清理自己建立的追蹤。
+Start the local test service and set these variables. The example checks quota, resolves a channel, subscribes, performs concurrent reads, retrieves recent videos, and removes the subscription it created.
 
 ```sh
 export UTUNOTI_BASE_URL=http://127.0.0.1:8080
@@ -61,4 +61,4 @@ export UTUNOTI_CACHE_DIR="$(mktemp -d)"
 mvn -q compile exec:java -Dexec.mainClass=com.utunoti.sdk.Smoke
 ```
 
-搭配共用通知測試服務時，設定 `UTUNOTI_SMOKE_NOTIFY=1` 即可驗證通知 ACK、重連及去重。
+Set `UTUNOTI_SMOKE_NOTIFY=1` with the shared notification test service to verify ACKs, reconnection, and duplicate handling.

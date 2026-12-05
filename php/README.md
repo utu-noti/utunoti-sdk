@@ -1,12 +1,12 @@
-# UtuNoti PHP SDK
+# utu-noti PHP SDK
 
-需要 PHP 8.2 以上、Composer、cURL、PDO 及 PDO SQLite 擴充套件。從 GitHub Releases [下載 PHP SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip)。
+Requires PHP 8.2 or later, Composer, and the cURL, PDO, and PDO SQLite extensions. [Download the PHP SDK 0.1.0](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-php-0.1.0.zip) from GitHub Releases.
 
-## 安裝
+## Install
 
-解壓後，進入 `utunoti-php-0.1.0` 目錄並執行 `composer install`。在程式中載入該目錄的 `vendor/autoload.php`。從原始碼使用時，可在 `php/` 目錄執行相同指令。
+Extract the archive, open the `utunoti-php-0.1.0` directory, and run `composer install`. Load `vendor/autoload.php` from that directory in your application. When installing from source, run the same command in `php/`.
 
-若應用程式已由 Composer 管理，把 SDK 解壓至應用程式的 `packages/utunoti-php-0.1.0`，並將以下設定合併至應用程式的 `composer.json`。
+If Composer already manages your application, extract the SDK to `packages/utunoti-php-0.1.0` in your application and merge these settings into its `composer.json`.
 
 ```json
 {
@@ -23,11 +23,11 @@
 }
 ```
 
-執行 `composer require utunoti/sdk:0.1.0` 安裝。應用程式可透過既有的 Composer autoloader 載入 `UtuNoti\Client`。
+Run `composer require utunoti/sdk:0.1.0` to install it. Your application can load `UtuNoti\Client` through its existing Composer autoloader.
 
-## 使用方式
+## Get started
 
-在會員頁建立 SDK 金鑰，將它放在程式的私有設定，並指定服務網址及可寫入的本機快取目錄。
+Create an SDK key on your utu-noti account page. Store the key in your application's private configuration and specify the service URL and a writable local cache directory.
 
 ```php
 use UtuNoti\Client;
@@ -42,10 +42,10 @@ if (($videos['code'] ?? null) === 'LIST_REFRESH_PENDING') {
 }
 ```
 
-- `me()` 驗證服務環境與帳號。`subscribe()`、`listSubscriptions()` 和 `unsubscribe()` 管理追蹤。額度查詢回傳本期上限、已用、剩餘次數及 UTC 時間，免扣取表額度。
-- 預設最多每秒發送 4 筆請求，建構參數 `requestsPerSecond` 可調整。請求前的等待計入期限。共用同一快取目錄的 PHP 程序，在身分確認後按服務環境和帳號共用發送間隔。跨主機的整體額度仍由服務端執行。
-- 有效列表直接讀取本機 SQLite。需要驗證時傳送 ETag。收到 `202` 時依 `retry_at` 或 `Retry-After` 重試，上限三次。可重試的網路錯誤與暫時性 `503` 同樣受查詢期限約束。
-- `watch($handler, $shouldStop)` 適合常駐 CLI worker。回呼正常返回後保存事件 ID 和游標，再送 ACK。斷線按已保存游標重新連線，失效時重同步追蹤列表。請讓回呼快速完成，耗時工作可先送入應用程式的佇列，讓同一 worker 持續處理心跳。
-- 服務錯誤透過 `ApiError` 提供 `errorCode`、HTTP `status` 及可適用的 `retryAt` 與註冊網址。請勿將金鑰放入程式輸出。連線使用 HTTPS／WSS，本機回環測試可用 HTTP。
+- `me()` verifies the service environment and account. Use `subscribe()`, `listSubscriptions()`, and `unsubscribe()` to manage subscriptions. A quota query returns the current limit, usage, remaining requests, and UTC timestamps without consuming video list quota.
+- The SDK defaults to 4 requests per second. Use the `requestsPerSecond` constructor argument to change it. Time spent waiting to send counts toward the deadline. PHP processes that share a cache directory use the same request pacing after identity verification for a given service environment and account. The service enforces the total quota across hosts.
+- The SDK serves valid video lists from local SQLite and sends the ETag when revalidation is needed. After a `202`, it retries according to `retry_at` or `Retry-After`, up to three attempts. Retryable network failures and temporary `503` responses are also subject to the query deadline.
+- Use `watch($handler, $shouldStop)` in a long-running CLI worker. After the handler returns successfully, the SDK saves the event ID and cursor and sends an ACK. It uses the saved cursor after disconnection and resynchronizes followed channel lists if that cursor expires. Keep handlers short. Queue longer work in the application so the worker can continue handling heartbeats.
+- `ApiError` provides `errorCode`, HTTP `status`, and, where applicable, `retryAt` and the registration URL. Keep the key out of application output. Connections use HTTPS or WSS, and local loopback tests may use HTTP.
 
-`examples/smoke.php` 使用 `UTUNOTI_BASE_URL`、`UTUNOTI_API_KEY`、`UTUNOTI_SMOKE_CHANNEL` 與 `UTUNOTI_CACHE_DIR`。共用測試方式見 [SDK 驗收](../README.md)。
+`examples/smoke.php` uses `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_SMOKE_CHANNEL`, and `UTUNOTI_CACHE_DIR`. See the [shared SDK smoke tests](../README.md#test-the-sdk).

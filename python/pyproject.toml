@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "utunoti"
 version = "0.1.0"
-description = "Asynchronous UtuNoti SDK and CLI"
+description = "Asynchronous utu-noti SDK and CLI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["aiohttp>=3.12,<4", "platformdirs>=4,<5"]

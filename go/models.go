@@ -1,4 +1,4 @@
-// Package utunoti provides a client for the UtuNoti REST API and hosted notifications.
+// Package utunoti provides a client for the utu-noti REST API and hosted notifications.
 package utunoti
 
 import (

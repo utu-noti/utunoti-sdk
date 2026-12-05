@@ -1,6 +1,6 @@
 {
   "name": "utunoti/sdk",
-  "description": "UtuNoti API and notification client for PHP",
+  "description": "utu-noti API and notification client for PHP",
   "type": "library",
   "require": {
     "php": "^8.2",

@@ -5,8 +5,8 @@
   <groupId>com.utunoti</groupId>
   <artifactId>utunoti-sdk</artifactId>
   <version>0.1.0</version>
-  <name>UtuNoti Java SDK</name>
-  <description>UtuNoti API and notification client for Java</description>
+  <name>utu-noti Java SDK</name>
+  <description>utu-noti API and notification client for Java</description>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

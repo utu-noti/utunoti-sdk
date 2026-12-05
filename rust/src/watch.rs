@@ -66,7 +66,7 @@ impl Client {
     /// Receive published and updated notifications until the future is cancelled or errors.
     ///
     /// A failed callback stops the watch and leaves that event eligible for replay. Returning
-    /// success saves its event ID and cursor before acknowledging it to UtuNoti.
+    /// success saves its event ID and cursor before acknowledging it to utu-noti.
     pub async fn watch<F, Fut, E>(&self, mut handler: F) -> Result<()>
     where
         F: FnMut(Event) -> Fut,

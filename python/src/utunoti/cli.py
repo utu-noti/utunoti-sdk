@@ -58,23 +58,23 @@ def _settings(args: argparse.Namespace) -> dict:
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         self.print_usage(sys.stderr)
-        self.exit(2, "參數有誤，請使用 --help 查看指令。\n")
+        self.exit(2, "Invalid arguments. Use --help to see available commands.\n")
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = _Parser(prog="utunoti", description="UtuNoti 影片列表與通知")
-    parser.add_argument("--base-url", help="UtuNoti API 基底網址")
-    parser.add_argument("--cache-dir", help="本機快取目錄")
-    parser.add_argument("--registration-url", help="UtuNoti 會員登入網址")
+    parser = _Parser(prog="utunoti", description="Query utu-noti video lists and receive notifications")
+    parser.add_argument("--base-url", help="utu-noti API base URL")
+    parser.add_argument("--cache-dir", help="Local cache directory")
+    parser.add_argument("--registration-url", help="utu-noti sign-in URL")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("me", help="查詢已驗證的服務帳號")
-    commands.add_parser("quota", help="查詢帳號的影片列表額度")
-    commands.add_parser("resolve", help="解析 YouTube 頻道").add_argument("channel_input")
-    commands.add_parser("follow", help="追蹤頻道").add_argument("channel_id")
-    commands.add_parser("subscriptions", help="列出目前追蹤的頻道")
-    commands.add_parser("unfollow", help="取消追蹤頻道").add_argument("channel_id")
-    commands.add_parser("videos", help="查詢近期影片").add_argument("channel_id")
-    commands.add_parser("watch", help="持續接收影片事件")
+    commands.add_parser("me", help="Show the authenticated service account")
+    commands.add_parser("quota", help="Show the account's video list quota")
+    commands.add_parser("resolve", help="Resolve a YouTube channel").add_argument("channel_input")
+    commands.add_parser("follow", help="Follow a channel").add_argument("channel_id")
+    commands.add_parser("subscriptions", help="List followed channels")
+    commands.add_parser("unfollow", help="Unfollow a channel").add_argument("channel_id")
+    commands.add_parser("videos", help="List recent videos").add_argument("channel_id")
+    commands.add_parser("watch", help="Watch for video events")
     return parser
 
 
@@ -83,7 +83,7 @@ def _json_default(obj: object):
         return obj.isoformat().replace("+00:00", "Z")
     if is_dataclass(obj):
         return asdict(obj)
-    raise TypeError("無法輸出 JSON")
+    raise TypeError("Cannot serialize the value as JSON.")
 
 
 def _print_json(value: object) -> None:
@@ -134,5 +134,5 @@ def main(argv: list[str] | None = None) -> int:
             print(f"retry_at {error.retry_at.isoformat()}", file=sys.stderr)
         return 2 if error.code == "INVALID_ARGUMENT" and error.status is None else 1
     except OSError:
-        print("OUTPUT_ERROR 無法寫入輸出。", file=sys.stderr)
+        print("OUTPUT_ERROR Could not write output.", file=sys.stderr)
         return 1

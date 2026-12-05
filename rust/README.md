@@ -1,21 +1,21 @@
-# UtuNoti Rust SDK
+# utu-noti Rust SDK
 
-適用於使用 Tokio 的 Rust 2024 專案。使用 SDK 金鑰查詢額度、追蹤公開頻道、快取影片列表與接收通知。
+For Rust 2024 projects that use Tokio. Use a utu-noti API key to check quota, follow public channels, cache video lists, and receive notifications.
 
-## 安裝
+## Install
 
-從 GitHub Releases 下載 [Rust SDK 原始碼 ZIP](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) 並解壓。將應用程式的 `Cargo.toml` 指向含有 SDK `Cargo.toml` 的目錄。
+Download the [Rust SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-rust-0.1.0.zip) from GitHub Releases and extract it. Point your application's `Cargo.toml` to the directory that contains the SDK's `Cargo.toml`.
 
 ```toml
 [dependencies]
 utunoti-sdk = { path = "../utunoti-rust-0.1.0" }
 ```
 
-若已複製 [公開倉庫](https://github.com/utu-noti/utunoti-sdk)，可將路徑換成 `../utunoti-sdk/rust`。Cargo 套件名稱是 `utunoti-sdk`，Rust 程式使用 `utunoti_sdk`。
+If you cloned the [public repository](https://github.com/utu-noti/utunoti-sdk), you can use `../utunoti-sdk/rust` as the path. The Cargo package name is `utunoti-sdk` and the Rust code uses `utunoti_sdk`.
 
-## 開始使用
+## Get started
 
-設定 `UTUNOTI_BASE_URL` 和 `UTUNOTI_API_KEY`。基底網址使用 HTTPS；本機 loopback 測試可使用 HTTP。也可用 `Client::builder()` 的 `base_url`、`api_key`、`cache_dir`、`timeout` 和 `requests_per_second` 明確設定。環境變數 `UTUNOTI_REQUESTS_PER_SECOND` 預設為 4。
+Set `UTUNOTI_BASE_URL` and `UTUNOTI_API_KEY`. The base URL uses HTTPS, with HTTP allowed for loopback testing. Alternatively, configure `base_url`, `api_key`, `cache_dir`, `timeout`, and `requests_per_second` with `Client::builder()`. `UTUNOTI_REQUESTS_PER_SECOND` defaults to 4 requests per second.
 
 ```rust
 use utunoti_sdk::{Client, Videos};
@@ -34,12 +34,12 @@ async fn check(client: &Client, input: &str) -> utunoti_sdk::Result<()> {
 }
 ```
 
-- `me` 在使用快取前驗證環境、帳號和通知流。Rust SDK 在使用者快取目錄中的 `utunoti/rust` 使用自己的 SQLite 檔案。用 `UTUNOTI_CACHE_DIR` 可指定目錄。
-- `get_account_quota` 有七個欄位 `phase`、`window_start`、`reset_at`、`observed_at`、`limit`、`used`、`remaining`。錯誤提供 `code`、HTTP `status`、`retry_at` 或 `registration_url`。
-- `get_videos` 會依服務建議時間重試。預設單次操作整體期限 30 秒，最多三次影片列表請求。條件查詢使用 ETag；快取超過硬期限時清除。共用同一個 `Client` 或其 clone 的重疊查詢共用進行中的工作。
-- REST、重試及 WebSocket 握手都在送出前限速。驗證後，同程序中同環境與帳號的客戶端共用發送節奏。可丟棄操作 future 以取消等待；合併查詢仍會服務其他等候者。
+- `me` verifies the environment, account, and notification stream before the SDK uses the cache. The SDK uses its own SQLite file under `utunoti/rust` in the user's cache directory. Set `UTUNOTI_CACHE_DIR` to choose another directory.
+- `get_account_quota` returns seven fields, `phase`, `window_start`, `reset_at`, `observed_at`, `limit`, `used`, and `remaining`. Errors provide `code` and, when applicable, HTTP `status`, `retry_at`, or `registration_url`.
+- `get_videos` retries at the time recommended by the service. The default overall deadline is 30 seconds, with a maximum of three video list requests. Conditional requests use ETags. The SDK removes cached lists that reach the hard expiration. Overlapping queries on the same `Client` or its clones share in-flight work.
+- REST requests, retries, and WebSocket handshakes wait for a send slot. After verification, clients using the same environment and account share request pacing within a process. Drop a future to cancel the wait. A shared query continues serving the other callers.
 
-`watch` 依順序把影片事件交給非同步回呼。成功回傳後才保存 `event_id` 和游標，再向服務送 ACK。若回呼失敗，重新呼叫 `watch` 可續傳。應用程式對外部寫入可使用 `event_id` 去重，涵蓋寫入完成而游標尚未儲存時的中斷。以 `tokio::select!` 或停止執行中的 Tokio task 結束收聽。每個快取目錄中的同一通知流限一個活躍的 `watch`。列表異動事件會讓該頻道快取待更新。
+`watch` passes video events to an asynchronous callback in order. Once the callback succeeds, the SDK saves `event_id` and the cursor, then sends an ACK. If a callback fails, call `watch` again to resume. Use `event_id` to deduplicate external writes if an interruption occurs after the write completes and before the cursor is saved. Use `tokio::select!` or abort the running Tokio task to stop listening. Each cache directory allows one active listener per stream. List change events mark the channel cache for refresh.
 
 ```rust
 client.watch(|event| async move {
@@ -48,9 +48,9 @@ client.watch(|event| async move {
 }).await?;
 ```
 
-## 本機驗證
+## Test locally
 
-設定 `UTUNOTI_BASE_URL`、`UTUNOTI_API_KEY`、`UTUNOTI_SMOKE_CHANNEL` 與獨立的 `UTUNOTI_CACHE_DIR`。範例會在測試帳號追蹤指定頻道、並發讀取訂閱、讀取影片與額度，最後移除範例新建的追蹤。共用 WebSocket fixture 另設 `UTUNOTI_SMOKE_NOTIFY=1`。
+Set `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_SMOKE_CHANNEL`, and an isolated `UTUNOTI_CACHE_DIR`. The example subscribes to the specified channel on a test account, reads subscriptions concurrently, retrieves videos and quota, and removes the subscription it created. Set `UTUNOTI_SMOKE_NOTIFY=1` when using the shared WebSocket fixture.
 
 ```sh
 cargo test --locked

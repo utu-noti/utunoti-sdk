@@ -1,18 +1,18 @@
-# UtuNoti Go SDK
+# utu-noti Go SDK
 
-用 Go 1.22 以上查詢帳號、取表額度、追蹤頻道與接收通知。
+Use Go 1.22 or later to look up your account and video list quota, manage channel subscriptions, and receive notifications.
 
-## 安裝
+## Install
 
-在你的 Go 專案目錄執行下列指令，從公開倉庫安裝模組。
+Run this command from your Go project to install the module from the public repository.
 
 ```sh
 go get github.com/utu-noti/utunoti-sdk/go@v0.1.0
 ```
 
-這個版本對應倉庫標籤 `go/v0.1.0`。
+This version uses the repository tag `go/v0.1.0`.
 
-從 [Go SDK 下載檔](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-go-0.1.0.zip) 安裝時，先解壓，再於應用程式的 `go.mod` 指向 ZIP 解壓後含有 `go.mod` 的目錄。
+You can also extract the [Go SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-go-0.1.0.zip) and point your application's `go.mod` to the extracted directory that contains the SDK's `go.mod`.
 
 ```go
 require github.com/utu-noti/utunoti-sdk/go v0.1.0
@@ -20,11 +20,11 @@ require github.com/utu-noti/utunoti-sdk/go v0.1.0
 replace github.com/utu-noti/utunoti-sdk/go => ../utunoti-go-0.1.0
 ```
 
-程式可用 `import utunoti "github.com/utu-noti/utunoti-sdk/go"` 載入。用 `go test ./...` 驗證 SDK 原始碼。
+Use `import utunoti "github.com/utu-noti/utunoti-sdk/go"` in your code. Run `go test ./...` to test the SDK from source.
 
-## 連線
+## Connect
 
-由 [UtuNoti](https://utunoti.com/) 帳號申請 API Key。SDK 讀取 `UTUNOTI_BASE_URL`、`UTUNOTI_API_KEY`、`UTUNOTI_CACHE_DIR` 和 `UTUNOTI_REQUESTS_PER_SECOND`。可用 `Options` 覆寫。API 網址接受 HTTPS，開發用的 HTTP 只接受 loopback。HTTP 與 WebSocket 皆關閉轉址，金鑰經 Bearer 標頭傳送。
+Create an API key on the [utu-noti account page](https://utu-noti.com/dashboard/keys). The SDK reads `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_CACHE_DIR`, and `UTUNOTI_REQUESTS_PER_SECOND`. Use `Options` to override them. API URLs use HTTPS. For local development, HTTP is allowed on loopback only. HTTP and WebSocket both reject redirects and send the API key in the Bearer authorization header.
 
 ```go
 client, err := utunoti.New(utunoti.Options{})
@@ -55,17 +55,17 @@ if err != nil {
 fmt.Println(len(list.Items))
 ```
 
-## 節流與本機狀態
+## Rate limits and local state
 
-- 預設每秒 4 次，兩次傳送至少相隔 250 毫秒。REST 首次身分驗證、讀取、寫入、重試與 WebSocket 握手都經過節流。相同環境與帳號在同一 Go 程序共用節流；新憑證須待 `Me` 辨識身分。處理程序之間由服務端管理額度。
-- 支援 `context.Context` 取消與期限，排隊時間包含在操作期限。預設單次操作 30 秒，連線階段 5 秒。影片查詢最多發出三次，遵從 `Retry-After` 和 `retry_at`。`Follow`、`Unfollow` 不自動重試。
-- 影片快取依環境、帳號及頻道隔離。軟期限內用本機資料，軟期限外使用 `ETag` 驗證，硬期限到就移除本文。相同 Client 的並發取表共用進行中的查詢，個別呼叫取消時其他等待者仍可完成。
-- `Watch(ctx, handler)` 依序接收影片事件，在回呼成功後保存游標與事件 ID，再送 ACK。請以事件 ID 實作外部操作的去重。列表異動會使快取進入待驗證狀態；回放過期會透過追蹤清單重建列表。每個快取目錄只允許一個同流消費者。
-- 錯誤透過 `errors.As` 辨識 `*utunoti.Error` 或 `*utunoti.RefreshPending`。取消和逾時可用 `errors.Is` 判斷標準的 Context 錯誤。
+- The default rate is 4 requests per second with at least 250 milliseconds between sends. This applies to the first REST identity check, reads, writes, retries, and WebSocket handshakes. Verified clients with the same environment and account share pacing within a Go process. `Me` identifies the account when a client uses new credentials. The service enforces quota across processes.
+- Use `context.Context` for cancellation and deadlines. Queuing counts toward the operation deadline. An operation defaults to 30 seconds, with a 5-second connection timeout. Video queries send at most three requests and honor `Retry-After` and `retry_at`. `Follow` and `Unfollow` are sent once.
+- The video cache is scoped to the environment, account, and channel. The SDK serves cached lists until the soft expiration, revalidates with `ETag`, and removes the cached body at the hard expiration. Concurrent queries on the same client share an in-flight request. Other callers can still receive its result when one caller cancels.
+- `Watch(ctx, handler)` processes video events in order. After a successful callback, it saves the cursor and event ID and sends an ACK. Use the event ID to deduplicate external writes. List changes mark the cache for revalidation. If the replay window expires, the SDK rebuilds lists for the subscribed channels. Each cache directory allows one listener per notification stream.
+- Use `errors.As` to identify `*utunoti.Error` or `*utunoti.RefreshPending`. Use `errors.Is` to identify standard context cancellation and deadline errors.
 
-## 本機整合範例
+## Local integration example
 
-先啟動專案的本機測試服務，再設定下列環境變數：
+Start the local test service, then set these environment variables.
 
 ```sh
 export UTUNOTI_BASE_URL=http://127.0.0.1:8080
@@ -75,4 +75,4 @@ export UTUNOTI_CACHE_DIR="$(mktemp -d)"
 go run ./examples/smoke
 ```
 
-範例會查額度、解析頻道、追蹤、並發讀取、查近期影片，最後清理自己建立的追蹤。搭配共用通知測試服務時，設定 `UTUNOTI_SMOKE_NOTIFY=1` 可驗證 WebSocket 續傳與去重。
+The example checks quota, resolves a channel, subscribes, performs concurrent reads, retrieves recent videos, and removes the subscription it created. Set `UTUNOTI_SMOKE_NOTIFY=1` with the shared notification test service to verify WebSocket resume and duplicate handling.

@@ -24,7 +24,7 @@ import java.util.function.Consumer;
 import static com.utunoti.sdk.Models.*;
 import static com.utunoti.sdk.Scheduling.*;
 
-/** A thread-safe client for one UtuNoti API origin and credential. */
+/** A thread-safe client for one utu-noti API origin and credential. */
 public final class UtuNotiClient implements AutoCloseable {
     public record Options(String apiKey, String baseUrl, String registrationUrl, Path cacheDir,
                           double requestsPerSecond, Duration timeout, Duration connectTimeout, int cacheEntries) {

@@ -1,21 +1,21 @@
-# UtuNoti Python SDK 與 CLI
+# utu-noti Python SDK and CLI
 
-需要 Python 3.12 以上。用 Google 帳號登入 UtuNoti 網站後，從會員頁申請 UtuNoti API Key。網站登入使用 Google OIDC。SDK 使用綁定服務帳號的 UtuNoti API Key。
+Requires Python 3.12 or later. Sign in to utu-noti with Google, then create a utu-noti API key from your account page. The website uses Google OIDC. The SDK authenticates with the API key tied to your service account.
 
-[官網 Python 新片通知教學](https://utu-noti.com/docs/python-quickstart?lang=zh-Hant) 包含安裝、建立金鑰、追蹤頻道與收聽第一則通知。
+The [Python quickstart](https://utu-noti.com/docs/python-quickstart?lang=en) covers installation, API key setup, channel subscriptions, and your first notification.
 
-## 安裝與第一次查詢
+## Install and make your first request
 
-從 GitHub Releases 下載 [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl)，在 Python 3.12 以上的虛擬環境中安裝。
+Download the [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0-py3-none-any.whl) from GitHub Releases and install it in a Python 3.12 or newer virtual environment.
 
 ```sh
 python -m pip install ./utunoti-0.1.0-py3-none-any.whl
 utunoti --help
 ```
 
-從儲存庫原始碼安裝時，在倉庫根目錄執行 `python -m pip install ./python`。在 `python/` 執行 `python -m build` 可建置 wheel 與原始碼發行檔。
+To install from source, run `python -m pip install ./python` from the repository root. Run `python -m build` in `python/` to build a wheel and source distribution.
 
-設定 `UTUNOTI_API_KEY` 與 `UTUNOTI_BASE_URL`。公測的 API 基底網址為 `https://utu-noti.com`。開發測試可指定 loopback HTTP，例如 `http://127.0.0.1:8787`。本工作版本由使用環境提供 API 和註冊網址。若需另外指定網站入口，設定 `UTUNOTI_REGISTRATION_URL` 為會員登入頁。未設定該值時，SDK 使用服務回傳的註冊網址或已配置 API origin 的 `/login`。
+Set `UTUNOTI_API_KEY` and `UTUNOTI_BASE_URL`. The public beta API base URL is `https://utu-noti.com`. For local development, a loopback HTTP URL such as `http://127.0.0.1:8787` is allowed. Set `UTUNOTI_REGISTRATION_URL` to use a separate sign-in page. Otherwise, the SDK uses the registration URL returned by the service or `/login` on the configured API origin.
 
 ```sh
 utunoti me
@@ -28,23 +28,23 @@ utunoti watch
 utunoti unfollow UCaaaaaaaaaaaaaaaaaaaaaa
 ```
 
-請把範例中的 handle 和頻道 ID 換成解析結果。查詢只取得清單。先追蹤頻道，才能接收該頻道的通知。CLI 將結果輸出為 JSON，通知每行一筆。錯誤與註冊指引寫到 stderr。退出碼 `0` 代表成功或用 Ctrl+C 結束收聽，`1` 代表服務或處理失敗，`2` 代表參數錯誤。
+Replace `@example` with your channel handle and use the resolved channel ID in the remaining commands. Follow a channel before listening for its notifications. The CLI writes results as JSON and emits one JSON object per notification line. Errors and sign-up guidance go to standard error. Exit code `0` means success or that you stopped the listener with Ctrl+C. Exit code `1` indicates a service or processing error, and `2` indicates invalid arguments.
 
-## 設定
+## Configuration
 
-| 設定 | CLI 優先順序 |
+| Setting | CLI precedence |
 | --- | --- |
-| API Key | `UTUNOTI_API_KEY`，其次是使用者私有 `config.toml` 的 `api_key`。 |
-| API 網址 | `--base-url`，`UTUNOTI_BASE_URL`，`config.toml` 的 `base_url`。 |
-| 註冊網址 | `--registration-url`，`UTUNOTI_REGISTRATION_URL`，`config.toml` 的 `registration_url`。 |
-| 快取目錄 | `--cache-dir`，`UTUNOTI_CACHE_DIR`，`config.toml` 的 `cache_dir`，作業系統的使用者快取目錄。 |
-| 請求頻率 | `UTUNOTI_REQUESTS_PER_SECOND`，預設每秒 4 次。Python 可用 `requests_per_second` 建構參數覆蓋。 |
+| API key | `UTUNOTI_API_KEY`, then `api_key` in the user's private `config.toml`. |
+| API URL | `--base-url`, then `UTUNOTI_BASE_URL`, then `base_url` in `config.toml`. |
+| Registration URL | `--registration-url`, then `UTUNOTI_REGISTRATION_URL`, then `registration_url` in `config.toml`. |
+| Cache directory | `--cache-dir`, then `UTUNOTI_CACHE_DIR`, then `cache_dir` in `config.toml`, then the operating system's user cache directory. |
+| Request rate | `UTUNOTI_REQUESTS_PER_SECOND`, which defaults to 4 requests per second. Python code can override it with the `requests_per_second` constructor argument. |
 
-CLI 的全域參數放在子命令前。Linux／WSL 的設定檔在 `$XDG_CONFIG_HOME/utunoti/config.toml` 或 `~/.config/utunoti/config.toml`。含金鑰的檔案須由執行者擁有，模式為 `0600` 或更嚴格。Windows 原生 CLI 的金鑰使用環境變數。SDK 的 API 網址、註冊網址與金鑰以明確的建構參數優先，其次讀對應環境變數。SDK 以 `cache_dir` 建構參數改用其他快取目錄。
+Put global CLI options before the subcommand. On Linux and WSL, the configuration file is `$XDG_CONFIG_HOME/utunoti/config.toml` or `~/.config/utunoti/config.toml`. If it stores a key, it must be owned by the current user and have mode `0600` or stricter. On native Windows, set the key through the environment variable. For the SDK, constructor arguments for the API URL, registration URL, and API key take precedence over the corresponding environment variables. Use the `cache_dir` constructor argument to select a different cache directory.
 
-SDK 會在送出 REST 請求和發起 WebSocket 握手之前排程等候。身分驗證後，同一事件迴圈內屬於同一服務環境及帳號的 SDK 共用發送節奏。等候會計入請求期限。有效的本機快取可直接讀取。跨程序、網站和 MCP 的整體用量與頻率仍由服務端管控。
+The SDK schedules REST requests and WebSocket handshakes before sending them. After identity verification, clients in the same event loop share request pacing if they use the same service environment and account. Waiting counts toward the request deadline. The SDK can serve valid cached lists locally. The service enforces overall usage and rate limits across processes, the website, and MCP.
 
-## 非同步 SDK
+## Asynchronous SDK
 
 ```python
 import asyncio
@@ -65,19 +65,19 @@ async def main():
 asyncio.run(main())
 ```
 
-- 同一客戶端在同一事件迴圈使用。以 `async with` 或 `await client.aclose()` 關閉。
-- `me()` 回傳環境、服務帳號與通知流。輪替金鑰時建立新客戶端。重新驗證成功後，相同環境與帳號可沿用快取，相同通知流可續傳。核心按帳號計算跨入口用量。
-- `get_account_quota()` 和 `utunoti quota` 使用現有 API Key，即時查詢共用的影片列表額度。查詢本身不扣取表次數。SDK 回傳 `AccountQuota`，CLI 輸出同欄位的 JSON。`phase` 是計量階段，`window_start`、`reset_at`、`observed_at` 分別是本期起點、重置時間與讀取時間，皆為 UTC。`limit`、`used`、`remaining` 分別是本期上限、已用與剩餘次數。
-- `get_videos()` 回傳 `VideoList` 或帶 `retry_at` 的 `RefreshPending`。本機快取使用 SQLite，尊重 ETag 和資料硬期限。同一客戶端的並發查詢共用工作。可重試的網路錯誤、`202` 與暫時性 `503` 受整體期限和三次列表請求限制。帳號達限時透過 `UtuNotiError` 回傳 `LIST_RATE_LIMIT` 和 `retry_at`。
-- `watch(async_handler)` 按順序傳入 `video.published` 和 `video.updated`。列表異動提示由 SDK 設定待同步狀態。回呼成功後才保存事件 ID 和游標並 ACK。建議關聯外部副作用時使用 `event_id` 作為冪等鍵。回呼失敗會交還呼叫端。暫時斷線會重連。游標失效時先重建追蹤列表，再處理緩衝通知。
-- `UtuNotiError` 提供 `code`、適用的 HTTP `status`、`retry_at` 和 `registration_url`。REST 和 WebSocket 限於已設定的 API origin，拒絕重新導向。
+- Use each client on a single event loop. Close it with `async with` or `await client.aclose()`.
+- `me()` returns the service environment, account, and notification stream. Create a new client when rotating a key. After identity verification, you can reuse the cache for the same environment and account and resume the same notification stream. The service tracks usage across entry points by account.
+- `get_account_quota()` and `utunoti quota` use the current API key to read the shared video list quota without consuming it. The SDK returns `AccountQuota` and the CLI prints the same fields as JSON. `phase` identifies the metering phase. `window_start`, `reset_at`, and `observed_at` report the current window's start, its reset time, and when the quota was read, all in UTC. `limit`, `used`, and `remaining` report the current limit, usage, and available requests.
+- `get_videos()` returns `VideoList` or `RefreshPending` with a `retry_at` timestamp. The SQLite cache respects ETags and the hard expiration time. Concurrent queries on the same client share in-flight work. Retryable network failures, `202` responses, and temporary `503` responses are subject to the overall deadline and a maximum of three video list requests. If the account reaches its limit, `UtuNotiError` exposes `LIST_RATE_LIMIT` and `retry_at`.
+- `watch(async_handler)` delivers `video.published` and `video.updated` in order. List change notifications mark the cached list for refresh. The SDK stores the event ID and cursor and sends an ACK after the handler succeeds. Use `event_id` to deduplicate writes in external systems. Handler failures propagate to the caller. Temporary disconnections trigger a reconnect. If the cursor expires, the SDK rebuilds the tracked video lists before processing buffered notifications.
+- `UtuNotiError` provides `code` and, where applicable, HTTP `status`, `retry_at`, and `registration_url`. REST and WebSocket connections use the configured API origin and reject redirects.
 
-`examples/query.py`、`examples/watch.py` 可直接執行。`examples/webhook.py` 在 loopback 示範驗證時間、原始本文簽章和持久去重，從 `UTUNOTI_WEBHOOK_SECRET` 讀取簽章祕密。
+Run `examples/query.py` and `examples/watch.py` directly. `examples/webhook.py` demonstrates validating timestamps and signatures over the original request body and storing duplicate detection state. It binds to loopback and reads its signing secret from `UTUNOTI_WEBHOOK_SECRET`.
 
-## 本機驗證與整合
+## Local tests and integration
 
 ```sh
 python -m unittest discover -s tests -v
 ```
 
-測試以合成帳號、頻道、事件及可控制的時鐘對接 aiohttp loopback 測試服務。測試服務按規格回傳 REST 與 WebSocket 訊息。此組測試的 `200`／`304` 結算紀錄是測試模型。Rust 核心的正式用量、網站會員流程、正式 HTTPS 憑證與回放窗口需在整合環境驗收。
+The tests use synthetic accounts, channels, and events with a configurable clock and an aiohttp loopback service. The service implements the REST and WebSocket test contracts and models quota charges for `200` and `304`. Verify production metering, website sign-in, HTTPS certificates, and the replay window in an integration environment.

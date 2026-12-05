@@ -2,7 +2,7 @@
 name = "utunoti-sdk"
 version = "0.1.0"
 edition = "2024"
-description = "Async Rust client for the UtuNoti REST and notification APIs"
+description = "Async Rust client for the utu-noti REST and notification APIs"
 readme = "README.md"
 publish = false
 

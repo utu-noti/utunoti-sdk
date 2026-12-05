@@ -61,7 +61,7 @@ try {
   }
   const changedThroughNewWindow = before.window_start !== after.window_start;
   if (!changedThroughNewWindow) assert.ok(after.used >= before.used);
-  console.log("UtuNoti SDK smoke passed for " + channel.channel_id + ".");
+  console.log("utu-noti SDK smoke passed for " + channel.channel_id + ".");
 } finally {
   try {
     if (temporaryChannel) await client.unsubscribe(temporaryChannel);

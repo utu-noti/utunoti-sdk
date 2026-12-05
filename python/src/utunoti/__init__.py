@@ -1,4 +1,4 @@
-"""Typed asynchronous client for the UtuNoti public API."""
+"""Typed asynchronous client for the utu-noti public API."""
 
 from .client import UtuNotiClient
 from .errors import UtuNotiError

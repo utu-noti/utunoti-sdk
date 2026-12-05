@@ -13,7 +13,7 @@ async def main(channel_input: str) -> None:
         listing = await client.get_videos(channel.channel_id)
         print(f"{account.account_id} / {channel.title}")
         if isinstance(listing, RefreshPending):
-            print(f"影片列表補查中，最早重試時間 {listing.retry_at.isoformat()}")
+            print(f"The video list is still refreshing. Retry at {listing.retry_at.isoformat()}")
             return
         for video in listing.items:
             print(video.published_at.isoformat(), video.title, video.url)

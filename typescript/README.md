@@ -1,28 +1,28 @@
-# UtuNoti SDK for Node.js
+# utu-noti SDK for Node.js
 
-用 UtuNoti API Key 查詢近期影片、管理頻道追蹤與接收通知。適用 Node.js 22.13 以上，JavaScript 和 TypeScript 使用同一個套件。
+Use a utu-noti API key to retrieve recent videos, manage channel subscriptions, and receive notifications. The JavaScript and TypeScript clients use the same package and require Node.js 22.13 or later.
 
-## 安裝與設定
+## Install and configure
 
-從 GitHub Releases 下載 [Node.js 套件](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0.tgz)，在應用程式目錄安裝。
+Download the [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.0/utunoti-0.1.0.tgz) from GitHub Releases and install it from your application's directory.
 
 ```sh
 npm install ./utunoti-0.1.0.tgz
 ```
 
-從倉庫原始碼建置時，在 `typescript/` 執行 `npm ci`、`npm test` 及 `npm pack`。
+To build from source, run `npm ci`, `npm test`, and `npm pack` in `typescript/`.
 
-| 環境變數 | 用途 |
+| Environment variable | Purpose |
 | --- | --- |
-| `UTUNOTI_API_KEY` | 在 UtuNoti 網站申請的 API Key。 |
-| `UTUNOTI_BASE_URL` | UtuNoti API 的 HTTPS origin，公測使用 `https://utu-noti.com`。HTTP 僅允許本機回送位址。 |
-| `UTUNOTI_REGISTRATION_URL` | 選填。未設定時使用 API origin 的 `/login`。 |
-| `UTUNOTI_REQUESTS_PER_SECOND` | 選填。預設 4，每次發送相隔 250 毫秒。 |
-| `UTUNOTI_CACHE_DIR` | 選填。SQLite 快取與通知游標的本機目錄。預設位於目前使用者的快取目錄。 |
+| `UTUNOTI_API_KEY` | API key created on the utu-noti website. |
+| `UTUNOTI_BASE_URL` | utu-noti API HTTPS origin. The public beta uses `https://utu-noti.com`. HTTP is allowed on loopback only. |
+| `UTUNOTI_REGISTRATION_URL` | Optional. Defaults to `/login` on the API origin. |
+| `UTUNOTI_REQUESTS_PER_SECOND` | Optional. Defaults to 4 requests per second, 250 milliseconds apart. |
+| `UTUNOTI_CACHE_DIR` | Optional. Local directory for the SQLite cache and notification cursors. Defaults to the current user's cache directory. |
 
-建構參數優先於環境變數。REST 和 WebSocket 使用同一個 origin 及 Bearer 金鑰，各自停用轉址。此套件使用 Node.js 的網路和檔案 API。在 Node.js 22，內建 SQLite 可能顯示實驗功能提示。[Node.js SQLite 文件](https://nodejs.org/api/sqlite.html)
+Constructor arguments take precedence over environment variables. REST and WebSocket use the same origin and Bearer API key, and both reject redirects. The package uses Node.js networking and filesystem APIs. The built-in SQLite module may print an experimental feature warning on Node.js 22. [Node.js SQLite documentation](https://nodejs.org/api/sqlite.html)
 
-## 查詢與管理追蹤
+## Query videos and manage subscriptions
 
 ```js
 import { UtuNotiClient } from "utunoti";
@@ -34,7 +34,7 @@ try {
   const channel = await client.resolveChannel("@your-channel");
   const result = await client.getVideos(channel.channel_id);
   if ("code" in result) {
-    console.log("影片列表仍在更新，請於此時間後重試", result.retry_at);
+    console.log("The video list is being refreshed. Try again at", result.retry_at);
   } else {
     console.log(identity.account_id, quota.remaining, result.items);
   }
@@ -43,18 +43,18 @@ try {
 }
 ```
 
-- `listSubscriptions()` 回傳目前的追蹤列表。`subscribe(channelId)` 與 `unsubscribe(channelId)` 新增和移除追蹤。
-- 額度回應包含 `phase`、`window_start`、`reset_at`、`observed_at`、`limit`、`used` 與 `remaining`。日期沿用 API 的 UTC 字串。
-- `getVideos()` 在服務確認帳號後使用本機快取。軟期限過後依 ETag 驗證，硬期限過後重新抓取。空列表有效。
-- 所有網路請求、實際重試與 WebSocket 握手會先等發送時段。已確認屬於同一服務環境與帳號的 client 在同一個 Node.js 執行緒共用排程，採用目前 client 中最保守的速率。程序間的額度由服務管理。
-- 每次操作可加 `{ signal: controller.signal }` 取消。`timeoutMs` 預設 30 秒，涵蓋排隊和重試。`connectTimeoutMs` 預設 5 秒。設定在建構參數以毫秒表示。
-- `UtuNotiError` 提供 `code`、`status`、`retry_at` 與 `registration_url`。取消會傳回呼叫端提供的 `signal.reason`。安全查詢依伺服器提示與剩餘期限重試，新增及移除追蹤各只發送一次。
+- `listSubscriptions()` returns your current channel subscriptions. Use `subscribe(channelId)` and `unsubscribe(channelId)` to add or remove subscriptions.
+- The quota response includes `phase`, `window_start`, `reset_at`, `observed_at`, `limit`, `used`, and `remaining`. The SDK preserves the API's UTC timestamp strings.
+- `getVideos()` uses the local cache after account verification. It revalidates with the ETag after the soft expiration and fetches a new list after the hard expiration. An empty list is valid.
+- Network requests, retries, and WebSocket handshakes wait for a scheduled send slot. Verified clients on the same Node.js thread share pacing when they use the same service environment and account. The lowest rate among those clients applies. The service enforces quota across processes.
+- Pass `{ signal: controller.signal }` to an operation to cancel it. The default `timeoutMs` is 30 seconds and includes queuing and retries. The default `connectTimeoutMs` is 5 seconds. Constructor timeouts are in milliseconds.
+- `UtuNotiError` provides `code`, `status`, `retry_at`, and `registration_url`. Cancellation propagates the caller's `signal.reason`. Safe requests retry according to server guidance and the remaining deadline. A subscription change is sent once.
 
-## 通知
+## Notifications
 
-先追蹤想接收通知的頻道。`watch(handler, { signal })` 依序呼叫 handler。handler 成功後才保存去重紀錄和游標，然後向服務回覆 ACK。中斷會使用游標重連，服務提示游標過期時重新查詢追蹤頻道的列表。SDK 會用 `channel.list_changed` 更新列表快取狀態。應用程式可用 `event_id` 讓外部操作能安全重試。保留快取目錄可在重啟後續傳，同一個目錄中的通知流一次由一個監聽者使用。
+Follow the channels you want to receive notifications for. `watch(handler, { signal })` calls the handler in event order. After the handler succeeds, the SDK saves the event ID for duplicate detection and the cursor, then sends an ACK. It reconnects using the saved cursor and refreshes the video lists for followed channels if the service reports that the cursor expired. The SDK uses `channel.list_changed` to mark cached lists for refresh. Use `event_id` to make external writes safe to retry. Keep the cache directory to resume after restarting. Each notification stream allows one listener per cache directory at a time.
 
-設定環境變數後，可在原始碼目錄執行下列指令。
+After setting the environment variables, run these commands from the source directory.
 
 ```sh
 npm run build
@@ -62,4 +62,4 @@ node examples/query.mjs @your-channel
 node examples/watch.mjs
 ```
 
-本機綜合測試需要另設 `UTUNOTI_SMOKE_CHANNEL` 及 `UTUNOTI_CACHE_DIR`，再執行 `npm run smoke`。測試會暫時追蹤指定頻道並在結束後移除本次新增的追蹤。搭配提供預設測試事件的服務時，可加 `UTUNOTI_SMOKE_NOTIFY=1` 驗證通知重連。
+For the local integration test, also set `UTUNOTI_SMOKE_CHANNEL` and `UTUNOTI_CACHE_DIR`, then run `npm run smoke`. The test subscribes to the selected channel and removes the subscription it created when it finishes. Set `UTUNOTI_SMOKE_NOTIFY=1` with a test service that provides notification fixtures to verify reconnection.
