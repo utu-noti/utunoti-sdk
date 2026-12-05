@@ -16,7 +16,7 @@ public class UtuNotiException extends IOException {
     }
 
     UtuNotiException(String code, int status, Instant retryAt, URI registrationUrl) {
-        super("utunoti: " + code + (status == 0 ? "" : " (HTTP " + status + ")"));
+        super("utu-noti: " + code + (status == 0 ? "" : " (HTTP " + status + ")"));
         this.code = code;
         this.status = status;
         this.retryAt = retryAt;

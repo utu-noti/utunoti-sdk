@@ -28,7 +28,7 @@ type reconnect struct {
 	retry time.Time
 }
 
-func (reconnect) Error() string { return "utunoti: notification connection interrupted" }
+func (reconnect) Error() string { return "utu-noti: notification connection interrupted" }
 
 // Watch consumes hosted notifications in order until ctx is cancelled or an
 // unrecoverable error occurs. A handler must finish successfully before its
