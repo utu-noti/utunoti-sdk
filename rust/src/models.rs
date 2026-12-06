@@ -67,7 +67,7 @@ pub enum Videos {
     Pending(RefreshPending),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum EventKind {
     #[serde(rename = "video.published")]
     VideoPublished,
@@ -87,6 +87,22 @@ pub struct Event {
     pub video_id: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
     pub list_version: Option<String>,
+}
+
+impl Event {
+    pub(crate) fn valid(&self) -> bool {
+        let details_present = match self.kind {
+            EventKind::VideoPublished | EventKind::VideoUpdated => {
+                self.video_id.as_ref().is_some_and(|id| !id.is_empty())
+                    && self.published_at.is_some()
+            }
+            EventKind::ChannelListChanged => self
+                .list_version
+                .as_ref()
+                .is_some_and(|version| !version.is_empty()),
+        };
+        !self.event_id.is_empty() && valid_channel(&self.channel_id) && details_present
+    }
 }
 
 pub(crate) fn valid_channel(channel_id: &str) -> bool {

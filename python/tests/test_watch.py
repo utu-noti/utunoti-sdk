@@ -141,7 +141,7 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         port = runner.addresses[0][1]
         return f"http://127.0.0.1:{port}"
 
-    async def service(self, ws_handler, *, me=None, list_subs=None, list_videos=None):
+    async def service(self, ws_handler, *, me=None, list_subs=None, list_videos=None, routes=()):
         async def default_me(request):
             return web.json_response(IDENTITY, headers={"Cache-Control": "no-store"})
 
@@ -156,6 +156,8 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
             app.router.add_get("/v1/subscriptions", list_subs)
         if list_videos:
             app.router.add_get("/v1/channels/{channel_id}/videos", list_videos)
+        for method, path, handler in routes:
+            app.router.add_route(method, path, handler)
         return await self.start(app)
 
     def client(self, base_url, *, api_key=API_KEY, **kwargs):
@@ -210,6 +212,147 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(acks, [ack("cursor-a"), ack("cursor-b"), ack("cursor-c")])
         self.assertEqual(handled, [("publish", "video.published"), ("edit", "video.updated")])
         self.assertEqual(self.ws_keys, [f"Bearer {API_KEY}"] * 2)
+
+    async def test_selected_types_preserve_transport_progress_and_activation_boundary(self):
+        selections, resumes, confirmed, handled = [], [], [], []
+        first_done = asyncio.Event()
+        last_done = asyncio.Event()
+        list_fetches = []
+
+        async def configure(request):
+            self.assertEqual(request.headers.get("Authorization"), f"Bearer {API_KEY}")
+            options = await request.json()
+            self.assertEqual(options["consumer_id"], "workers")
+            selections.append(options["event_types"])
+            enabled_after = {"video.published": "9007199254740990"}
+            if "video.updated" in options["event_types"]:
+                enabled_after["video.updated"] = "9007199254740992"
+            return web.json_response({
+                "consumer_id": "workers", "resume_cursor": "c0", "enabled_after": enabled_after,
+            })
+
+        async def list_videos(request):
+            list_fetches.append(request.headers.get("If-None-Match"))
+            return videos()
+
+        async def websocket(request):
+            ws, message = await accept(request)
+            resumes.append(message)
+            await ws.send_json(ready(message["cursor"]))
+            visit = len(resumes)
+            if visit == 1:
+                frames = [
+                    (1, "update-disabled", "video.updated", "9007199254740991"),
+                    (2, "list-changed", "channel.list_changed", "9007199254740992"),
+                    (3, "publication", "video.published", "9007199254740993"),
+                ]
+            elif visit == 2:
+                frames = [
+                    (4, "update-at-boundary", "video.updated", "9007199254740992"),
+                    (5, "update", "video.updated", "9007199254740993"),
+                ]
+            else:
+                frames = [(5, "update", "video.updated", "9007199254740993")]
+            for cursor, ident, kind, position in frames:
+                await ws.send_json({**envelope(f"c{cursor}", ident, kind), "sequence": position})
+                if visit == 2 and cursor == 5:
+                    self.assertIn((await within(ws.receive())).type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+                    return ws
+                confirmed.append(await within(ws.receive_json()))
+            (first_done if visit == 1 else last_done).set()
+            await ws.receive()
+            return ws
+
+        async def handler(event):
+            handled.append(event.event_id)
+            if len(resumes) == 2:
+                raise RuntimeError("handler interrupted")
+
+        base = await self.service(websocket, list_videos=list_videos,
+                                  routes=[("PUT", "/v1/events/consumer", configure)])
+        both = ["video.published", "video.updated"]
+        async with self.client(base, requests_per_second=200) as client:
+            await client.get_videos(CHANNEL)
+            watcher = asyncio.create_task(client.watch(handler, event_types=["video.published"], consumer_id="workers"))
+            self.watch_tasks.append(watcher)
+            await within(first_done.wait())
+            await self.stop(watcher)
+            await client.get_videos(CHANNEL)
+            with self.assertRaises(UtuNotiError) as failed:
+                await within(client.watch(handler, event_types=both, consumer_id="workers"))
+            self.assertEqual(failed.exception.code, "HANDLER_ERROR")
+
+        async with self.client(base, requests_per_second=200) as client:
+            watcher = asyncio.create_task(client.watch(handler, event_types=both, consumer_id="workers"))
+            self.watch_tasks.append(watcher)
+            await within(last_done.wait())
+            await self.stop(watcher)
+
+        self.assertEqual(resumes, [resume("c0"), resume("c3"), resume("c4")])
+        self.assertEqual(confirmed, [ack(f"c{position}") for position in range(1, 6)])
+        self.assertEqual(handled, ["publication", "update", "update"])
+        self.assertEqual(selections, [["video.published"], both, both])
+        self.assertEqual(list_fetches, [None, 'W/"version"'])
+
+    async def test_recovery_reads_signed_pages_and_confirms_explicitly(self):
+        calls = []
+        event1 = envelope("unused", "retained-publish")["event"]
+        event2 = envelope("unused", "retained-update", "video.updated")["event"]
+        gap = {"reason": "history_unavailable", "available_since": OBSERVED}
+
+        async def recovery(request):
+            self.assertEqual(request.headers.get("Authorization"), f"Bearer {API_KEY}")
+            payload = await request.json()
+            calls.append((request.path, payload))
+            if request.path.endswith("/ack"):
+                if payload["consumer_id"] != "workers":
+                    return web.json_response({"code": "INVALID_EVENT_CURSOR"}, status=400)
+                return web.json_response({"confirmed": True})
+            later = payload.get("cursor") == "signed-1"
+            return web.json_response({
+                "events": [event2] if later else [event1],
+                "next_cursor": "signed-2" if later else "signed-1",
+                "has_more": not later,
+                "gap": None if later else gap,
+            })
+
+        async def websocket(_request):
+            self.fail("Pull and acknowledgement must not open a WebSocket")
+
+        base = await self.service(websocket, routes=[
+            ("POST", "/v1/events/pull", recovery), ("POST", "/v1/events/ack", recovery),
+        ])
+        both = ["video.published", "video.updated"]
+        async with self.client(base, requests_per_second=200) as client:
+            first = await client.pull_events(consumer_id="workers", event_types=both, limit=1)
+        async with self.client(base, requests_per_second=200) as client:
+            self.assertEqual(await client.pull_events(consumer_id="workers", event_types=both, limit=1), first)
+            self.assertEqual(first.events[0].event_id, "retained-publish")
+            self.assertTrue(first.has_more)
+            self.assertEqual(first.gap.available_since.isoformat(), "2026-12-03T01:00:00+00:00")
+            with self.assertRaises(UtuNotiError) as wrong_consumer:
+                await client.ack_events(first.next_cursor, consumer_id="other")
+            self.assertEqual(wrong_consumer.exception.code, "INVALID_EVENT_CURSOR")
+            await client.ack_events(first.next_cursor, consumer_id="workers")
+            await client.ack_events(first.next_cursor, consumer_id="workers")
+            last = await client.pull_events(consumer_id="workers", cursor=first.next_cursor)
+            self.assertFalse(last.has_more)
+            self.assertIsNone(last.gap)
+            self.assertEqual(last.events[0].type, "video.updated")
+            await client.ack_events(last.next_cursor, consumer_id="workers")
+            with self.assertRaises(UtuNotiError) as invalid_limit:
+                await client.pull_events(limit=101)
+            self.assertEqual(invalid_limit.exception.code, "INVALID_ARGUMENT")
+
+        self.assertEqual(calls, [
+            ("/v1/events/pull", {"consumer_id": "workers", "event_types": both, "limit": 1}),
+            ("/v1/events/pull", {"consumer_id": "workers", "event_types": both, "limit": 1}),
+            ("/v1/events/ack", {"consumer_id": "other", "cursor": "signed-1"}),
+            ("/v1/events/ack", {"consumer_id": "workers", "cursor": "signed-1"}),
+            ("/v1/events/ack", {"consumer_id": "workers", "cursor": "signed-1"}),
+            ("/v1/events/pull", {"consumer_id": "workers", "cursor": "signed-1"}),
+            ("/v1/events/ack", {"consumer_id": "workers", "cursor": "signed-2"}),
+        ])
 
     async def test_handler_error_preserves_last_success_and_replays_on_restart(self):
         stages, resumes, acks = [], [], []

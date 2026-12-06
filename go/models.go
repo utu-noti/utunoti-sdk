@@ -68,7 +68,7 @@ type RefreshPending struct {
 }
 
 func (p *RefreshPending) Error() string {
-	return "utu-noti: LIST_REFRESH_PENDING"
+	return "utunoti: LIST_REFRESH_PENDING"
 }
 
 // Error reports a credential-safe failure with its stable service or SDK code.
@@ -81,9 +81,9 @@ type Error struct {
 
 func (e *Error) Error() string {
 	if e.Status != 0 {
-		return fmt.Sprintf("utu-noti: %s (HTTP %d)", e.Code, e.Status)
+		return fmt.Sprintf("utunoti: %s (HTTP %d)", e.Code, e.Status)
 	}
-	return "utu-noti: " + e.Code
+	return "utunoti: " + e.Code
 }
 
 func sdkError(code string) *Error { return &Error{Code: code} }

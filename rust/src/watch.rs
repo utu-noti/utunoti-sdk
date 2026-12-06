@@ -18,10 +18,10 @@ use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::error::{Error, Result};
-use crate::models::valid_channel;
+use crate::events::{EventSelection, check_event_types, checked_consumer};
 use crate::storage::{Stream, StreamState};
 use crate::transport::{Response, after, jitter, retry_delay};
-use crate::{Client, Event, EventKind, Session, Videos, revoked};
+use crate::{Client, Event, EventKind, Session, Videos, WatchOptions, revoked};
 
 /// Observable stages of the notification socket. An acknowledgement means the
 /// SDK sent the ACK after saving its cursor. The protocol has no ACK receipt.
@@ -37,6 +37,7 @@ pub enum WatchStatus<'a> {
 struct WatchHooks<F, O> {
     handler: F,
     observer: O,
+    selection: Option<EventSelection>,
 }
 
 const QUEUE_EVENTS: usize = 1000;
@@ -50,6 +51,7 @@ type Reader = SplitStream<Socket>;
 struct Queued {
     cursor: String,
     event: Event,
+    sequence: Option<String>,
     received_at: DateTime<Utc>,
     _buffer_bytes: OwnedSemaphorePermit,
 }
@@ -57,9 +59,15 @@ struct Queued {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Frame {
-    Ready { cursor: String },
+    Ready {
+        cursor: String,
+    },
     ResumeUnavailable,
-    Event { cursor: String, event: Event },
+    Event {
+        cursor: String,
+        event: Event,
+        sequence: Option<String>,
+    },
 }
 
 impl Client {
@@ -67,12 +75,28 @@ impl Client {
     ///
     /// A failed callback stops the watch and leaves that event eligible for replay. Returning
     /// success saves its event ID and cursor before acknowledging it to utu-noti.
-    pub async fn watch<F, Fut, E>(&self, mut handler: F) -> Result<()>
+    pub async fn watch<F, Fut, E>(&self, handler: F) -> Result<()>
     where
         F: FnMut(Event) -> Fut,
         Fut: Future<Output = std::result::Result<(), E>>,
     {
-        self.watch_with_observer(
+        self.watch_with_options(WatchOptions::default(), handler)
+            .await
+    }
+
+    /// Select callbacks by video event type. Skipped events are saved and ACKed
+    /// in sequence, and list change hints still invalidate cached video lists.
+    pub async fn watch_with_options<F, Fut, E>(
+        &self,
+        options: WatchOptions,
+        mut handler: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Event) -> Fut,
+        Fut: Future<Output = std::result::Result<(), E>>,
+    {
+        self.watch_internal(
+            options,
             |event, _| {
                 let future = (event.kind != EventKind::ChannelListChanged).then(|| handler(event));
                 async move {
@@ -96,10 +120,58 @@ impl Client {
         Fut: Future<Output = std::result::Result<(), E>>,
         O: FnMut(WatchStatus<'_>),
     {
+        self.watch_internal(WatchOptions::default(), handler, observer)
+            .await
+    }
+
+    async fn watch_internal<F, Fut, E, O>(
+        &self,
+        options: WatchOptions,
+        handler: F,
+        observer: O,
+    ) -> Result<()>
+    where
+        F: FnMut(Event, DateTime<Utc>) -> Fut,
+        Fut: Future<Output = std::result::Result<(), E>>,
+        O: FnMut(WatchStatus<'_>),
+    {
+        let consumer_stream = options.consumer_id.is_some() || options.event_types.is_some();
+        let consumer_id = checked_consumer(options.consumer_id.as_deref())?;
+        let types = options.event_types.as_deref();
+        if let Some(types) = types {
+            check_event_types(types)?;
+        }
         let session = self.session(self.deadline()).await?;
-        let stream = self.0.store.lock_stream(session.identity.clone()).await?;
-        let mut hooks = WatchHooks { handler, observer };
-        let watch = self.watch_loop(&session, &stream, &mut hooks);
+        let watch = async {
+            let stream = self
+                .0
+                .store
+                .lock_stream(
+                    session.identity.clone(),
+                    consumer_stream.then_some(consumer_id),
+                )
+                .await?;
+            let mut selection = None;
+            if let Some(types) = types {
+                let configured = self.register_event_consumer(consumer_id, types).await?;
+                let state = stream.state().await?;
+                if state.cursor.is_none() && !state.rebuilding {
+                    stream
+                        .set(StreamState {
+                            cursor: Some(configured.resume_cursor.clone()),
+                            ..StreamState::default()
+                        })
+                        .await?;
+                }
+                selection = Some(configured);
+            }
+            let mut hooks = WatchHooks {
+                handler,
+                observer,
+                selection,
+            };
+            self.watch_loop(&session, &stream, &mut hooks).await
+        };
         tokio::select! {
             biased;
             _ = session.revoked.cancelled() => Err(revoked()),
@@ -305,24 +377,15 @@ impl Client {
         let size_limit = Arc::new(Semaphore::new(QUEUE_BYTES));
         loop {
             let (frame, bytes) = self.frame(writer, reader).await?;
-            let Frame::Event { cursor, event } = frame else {
+            let Frame::Event {
+                cursor,
+                event,
+                sequence,
+            } = frame
+            else {
                 return Err(protocol());
             };
-            let details_present = match event.kind {
-                EventKind::VideoPublished | EventKind::VideoUpdated => {
-                    event.video_id.as_ref().is_some_and(|id| !id.is_empty())
-                        && event.published_at.is_some()
-                }
-                EventKind::ChannelListChanged => event
-                    .list_version
-                    .as_ref()
-                    .is_some_and(|version| !version.is_empty()),
-            };
-            if cursor.is_empty()
-                || event.event_id.is_empty()
-                || !valid_channel(&event.channel_id)
-                || !details_present
-            {
+            if cursor.is_empty() || !event.valid() {
                 return Err(protocol());
             }
             let budget = Arc::clone(&size_limit)
@@ -331,6 +394,7 @@ impl Client {
             tx.try_send(Queued {
                 cursor,
                 event,
+                sequence,
                 received_at: Utc::now(),
                 _buffer_bytes: budget,
             })
@@ -365,6 +429,7 @@ impl Client {
         while let Some(Queued {
             cursor,
             event,
+            sequence,
             received_at,
             _buffer_bytes: budget,
         }) = rx.recv().await
@@ -372,7 +437,16 @@ impl Client {
             drop(budget);
             let duplicate = stream.seen(event.event_id.clone()).await?;
             session.guard()?;
-            if !duplicate {
+            let deliver = if let Some(selection) = &hooks.selection {
+                let seq = sequence
+                    .and_then(|sequence| sequence.parse::<u64>().ok())
+                    .filter(|sequence| *sequence > 0)
+                    .ok_or_else(protocol)?;
+                selection.delivers(event.kind, seq)
+            } else {
+                true
+            };
+            if !duplicate && deliver {
                 (hooks.handler)(event.clone(), received_at)
                     .await
                     .map_err(|_| Error::new("HANDLER_ERROR"))?;

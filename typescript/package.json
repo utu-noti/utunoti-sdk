@@ -1,6 +1,6 @@
 {
   "name": "utunoti",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "utu-noti Node.js SDK for recent videos, subscriptions, quota, and notifications",
   "license": "UNLICENSED",
   "type": "module",

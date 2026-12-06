@@ -80,6 +80,16 @@ final class Wire {
         return time;
     }
 
+    static long sequence(JsonNode root, String field, int status) throws UtuNotiException {
+        String value = text(root, field, false, status);
+        if (!value.matches("0|[1-9][0-9]{0,18}")) throw protocol(status);
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException invalid) {
+            throw protocol(status);
+        }
+    }
+
     static long count(JsonNode root, String field, int status) throws UtuNotiException {
         JsonNode value = root.path(field);
         if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 0) throw protocol(status);
@@ -115,17 +125,21 @@ final class Wire {
     }
 
     static Event event(JsonNode root) throws UtuNotiException {
-        String id = text(root, "event_id", false, 0);
-        String kind = text(root, "type", false, 0);
-        String channel = text(root, "channel_id", false, 0);
-        Instant observed = time(root, "observed_at", 0);
-        if (!channelId(channel)) throw protocol(0);
+        return event(root, 0);
+    }
+
+    static Event event(JsonNode root, int status) throws UtuNotiException {
+        String id = text(root, "event_id", false, status);
+        String kind = text(root, "type", false, status);
+        String channel = text(root, "channel_id", false, status);
+        Instant observed = time(root, "observed_at", status);
+        if (!channelId(channel)) throw protocol(status);
         return switch (kind) {
             case "video.published", "video.updated" -> new Event(id, kind, channel, observed,
-                    text(root, "video_id", false, 0), time(root, "published_at", 0), null);
+                    text(root, "video_id", false, status), time(root, "published_at", status), null);
             case "channel.list_changed" -> new Event(id, kind, channel, observed,
-                    null, null, text(root, "list_version", false, 0));
-            default -> throw protocol(0);
+                    null, null, text(root, "list_version", false, status));
+            default -> throw protocol(status);
         };
     }
 

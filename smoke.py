@@ -12,6 +12,7 @@ import time
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).parent / "python" / "tests"))
+from core_smoke import boot, stop
 from test_http import CHANNEL, KEY, FakeCore, problem, utc
 from test_watch import ack, envelope, ready, resume
 
@@ -138,13 +139,14 @@ class Fixture(FakeCore):
               f"no rate-limit rejection, {mode}, WebSocket ACK)")
 
 
-async def run_example(args, address, cache):
+async def run_example(args, address, key, channel, cache, notify):
     env = {k: v for k, v in os.environ.items() if not k.startswith("UTUNOTI_")}
     env.update({
-        "UTUNOTI_BASE_URL": address, "UTUNOTI_API_KEY": KEY, "UTUNOTI_SMOKE_CHANNEL": CHANNEL,
+        "UTUNOTI_BASE_URL": address, "UTUNOTI_API_KEY": key, "UTUNOTI_SMOKE_CHANNEL": channel,
         "UTUNOTI_CACHE_DIR": str(cache), "UTUNOTI_REQUESTS_PER_SECOND": "4",
-        "UTUNOTI_SMOKE_NOTIFY": "1",
     })
+    if notify:
+        env["UTUNOTI_SMOKE_NOTIFY"] = "1"
     child = await asyncio.create_subprocess_exec(*args.command, cwd=args.cwd, env=env)
     try:
         code = await asyncio.wait_for(child.wait(), 180)
@@ -158,18 +160,30 @@ async def run_example(args, address, cache):
 
 async def check(args):
     with TemporaryDirectory(prefix="utunoti-sdk-smoke-") as path:
-        fixture = Fixture(args.expired_resume, args.handshake_limit)
-        address = await fixture.start()
-        try:
-            await run_example(args, address, Path(path) / "cache")
-            fixture.verify()
-        finally:
-            await fixture.runner.cleanup()
+        work = Path(path)
+        if args.server:
+            child, key, address = await boot(args.server.resolve(), work)
+            try:
+                from core_smoke import CHANNEL as DEMO_CHANNEL
+
+                await run_example(args, address, key, DEMO_CHANNEL, work / "cache", False)
+            finally:
+                await stop(child)
+            print("PASS Rust demo REST smoke")
+        else:
+            fixture = Fixture(args.expired_resume, args.handshake_limit)
+            address = await fixture.start()
+            try:
+                await run_example(args, address, KEY, CHANNEL, work / "cache", True)
+                fixture.verify()
+            finally:
+                await fixture.runner.cleanup()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", type=Path, required=True)
+    parser.add_argument("--server", type=Path)
     parser.add_argument("--expired-resume", action="store_true", help="Expire the first saved cursor in the loopback fixture")
     parser.add_argument("--handshake-limit", action="store_true", help="Reject the first WebSocket upgrade with Retry-After")
     parser.add_argument("command", nargs=argparse.REMAINDER)

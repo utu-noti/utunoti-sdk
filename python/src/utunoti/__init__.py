@@ -2,9 +2,13 @@
 
 from .client import UtuNotiClient
 from .errors import UtuNotiError
-from .models import AccountQuota, Channel, Event, Identity, RefreshPending, Subscription, Video, VideoList
+from .models import (
+    AccountQuota, Channel, Event, EventPage, EventType, Identity, RecoveryGap, RefreshPending, Subscription,
+    Video, VideoList,
+)
 
 __all__ = [
-    "AccountQuota", "Channel", "Event", "Identity", "RefreshPending", "Subscription",
+    "AccountQuota", "Channel", "Event", "EventPage", "EventType", "Identity", "RecoveryGap", "RefreshPending",
+    "Subscription",
     "UtuNotiClient", "UtuNotiError", "Video", "VideoList",
 ]

@@ -1,8 +1,8 @@
 import WebSocket, { type RawData } from "ws";
 import type { StreamState } from "./database.js";
 import { UtuNotiError } from "./errors.js";
-import { event, field, object, utcTimestamp } from "./models.js";
-import type { Identity, JsonObject, NotificationEvent, RefreshPending, Subscription, VideoEvent, VideoList } from "./models.js";
+import { event, eventSequence, field, object, utcTimestamp } from "./models.js";
+import type { EventBoundaries, EventConfiguration, Identity, JsonObject, NotificationEvent, RefreshPending, Subscription, VideoEvent, VideoList } from "./models.js";
 import { type Account, backoff, deadline, delay, isError, waitFor } from "./scheduling.js";
 import type { Storage } from "./storage.js";
 import { networkError, readResponse, type Transport } from "./transport.js";
@@ -11,6 +11,7 @@ export type NotificationHandler = (event: VideoEvent, signal: AbortSignal) => vo
 
 interface WatchOptions {
   handler: NotificationHandler;
+  configure?: () => Promise<EventConfiguration>;
   signal: AbortSignal;
   identity: Identity;
   account: Account;
@@ -211,10 +212,18 @@ function readyCursor(body: JsonObject, expected: string | null): string {
   }
 }
 
-function eventFrame(body: JsonObject): { cursor: string; notification: NotificationEvent } {
+function eventFrame(body: JsonObject, enabledAfter: EventBoundaries | undefined):
+  { cursor: string; notification: NotificationEvent; deliver: boolean } {
   try {
     if (body.type !== "event") throw new TypeError("type");
-    return { cursor: field(body, "cursor"), notification: event(object(body.event)) };
+    const notification = event(object(body.event));
+    let deliver = true;
+    if (enabledAfter !== undefined && notification.type !== "channel.list_changed") {
+      const sequence = eventSequence(body.sequence);
+      const boundary = enabledAfter.get(notification.type);
+      deliver = boundary !== undefined && sequence > boundary;
+    }
+    return { cursor: field(body, "cursor"), notification, deliver };
   } catch {
     throw new UtuNotiError("PROTOCOL_ERROR");
   }
@@ -239,7 +248,9 @@ async function rebuild(options: WatchOptions, anchor: string, connectionSignal: 
   }
 }
 
-async function connected(options: WatchOptions, socket: SocketSession): Promise<void> {
+async function connected(
+  options: WatchOptions, socket: SocketSession, enabledAfter: EventBoundaries | undefined,
+): Promise<void> {
   const { storage, identity, signal } = options;
   const state = await storage.call("stream", identity);
   const cursor = state.rebuilding ? state.anchor : state.cursor;
@@ -263,13 +274,13 @@ async function connected(options: WatchOptions, socket: SocketSession): Promise<
   if (state.rebuilding) await rebuild(options, ready, AbortSignal.any([signal, socket.ended]));
 
   for (;;) {
-    const { cursor, notification } = eventFrame(await socket.next(signal));
+    const { cursor, notification, deliver } = eventFrame(await socket.next(signal), enabledAfter);
     const duplicate = await storage.call("seen", identity, notification.event_id);
     signal.throwIfAborted();
     let change = null;
     if (!duplicate) {
       if (notification.type === "channel.list_changed") change = notification.channel_id;
-      else {
+      else if (deliver) {
         try {
           await waitFor(Promise.resolve().then(() => {
             signal.throwIfAborted();
@@ -302,6 +313,14 @@ export async function receiveNotifications(options: WatchOptions): Promise<void>
   signal.throwIfAborted();
   await storage.call("lockStream", identity);
   try {
+    const selection = await options.configure?.();
+    if (selection !== undefined) {
+      const state = await storage.call("stream", identity);
+      signal.throwIfAborted();
+      if (state.cursor === null && !state.rebuilding) {
+        await storage.call("setStream", identity, { cursor: selection.resumeCursor, rebuilding: false, anchor: null });
+      }
+    }
     let attempt = 0;
     while (!signal.aborted) {
       let socket: SocketSession | undefined;
@@ -309,7 +328,7 @@ export async function receiveNotifications(options: WatchOptions): Promise<void>
       const started = performance.now();
       try {
         socket = await openSocket(options);
-        await connected(options, socket);
+        await connected(options, socket, selection?.enabledAfter);
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof UtuNotiError && error.status === 401) options.invalidate(error);

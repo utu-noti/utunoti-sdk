@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { CacheEntry, CacheKey, Snapshot } from "./database.js";
 import { UtuNotiError } from "./errors.js";
 import * as models from "./models.js";
-import type { AccountQuota, Channel, Identity, JsonObject, RefreshPending, Subscription, VideoList } from "./models.js";
+import type { AccountQuota, Channel, EventPage, EventType, Identity, JsonObject, RefreshPending, Subscription, VideoList } from "./models.js";
 import { type Account, accountFor, backoff, deadline, delay, Flights, isError, originPacer, type Pacer, rememberAccount, verifiedAccount, waitFor } from "./scheduling.js";
 import { Storage } from "./storage.js";
 import { cachePolicy, endpoint, header, type Response, retryAt, Transport } from "./transport.js";
@@ -25,6 +25,19 @@ export interface ClientOptions {
 
 export interface OperationOptions {
   signal?: AbortSignal;
+}
+
+export interface EventConsumerOptions extends OperationOptions {
+  consumerId?: string;
+}
+
+export interface WatchOptions extends EventConsumerOptions {
+  eventTypes?: readonly EventType[];
+}
+
+export interface PullEventsOptions extends WatchOptions {
+  cursor?: string;
+  limit?: number;
 }
 
 interface Session {
@@ -240,7 +253,7 @@ export class UtuNotiClient {
   }
 
   async #call<T>(
-    method: "GET" | "POST" | "DELETE", path: string, statuses: readonly number[], decode: (body: JsonObject) => T,
+    method: "GET" | "POST" | "PUT" | "DELETE", path: string, statuses: readonly number[], decode: (body: JsonObject) => T,
     options?: OperationOptions, payload?: JsonObject,
   ): Promise<T> {
     const operation = this.#operation(options);
@@ -464,8 +477,69 @@ export class UtuNotiClient {
     if (refreshed && hard > Date.now()) return this.#readCached(previous, key[2]);
   }
 
-  async watch(handler: NotificationHandler, options: OperationOptions = {}): Promise<void> {
+  #consumerName(consumerId = "default"): string {
+    if (typeof consumerId !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(consumerId) ||
+        this.#transport.containsKey(consumerId)) throw new UtuNotiError("INVALID_ARGUMENT");
+    return consumerId;
+  }
+
+  #eventTypes(eventTypes: readonly EventType[] | undefined): EventType[] | undefined {
+    if (eventTypes === undefined) return undefined;
+    if (!Array.isArray(eventTypes)) throw new UtuNotiError("INVALID_ARGUMENT");
+    const selection = [...eventTypes];
+    if (selection.some((type) => type !== "video.published" && type !== "video.updated")) {
+      throw new UtuNotiError("INVALID_ARGUMENT");
+    }
+    return [...new Set(selection)];
+  }
+
+  #eventCursor(cursor: string): string {
+    if (typeof cursor !== "string" || !cursor || this.#transport.containsKey(cursor)) {
+      throw new UtuNotiError("INVALID_ARGUMENT");
+    }
+    return cursor;
+  }
+
+  #configureEvents(consumerId: string, selection: readonly EventType[], options: EventConsumerOptions) {
+    return this.#call(
+      "PUT", "/v1/events/consumer", [200], (body) => models.eventConfiguration(body, consumerId, selection), options,
+      { consumer_id: consumerId, event_types: selection },
+    );
+  }
+
+  /** Sets the active types for a durable consumer before watching or recovering. */
+  async configureEventTypes(eventTypes: readonly EventType[], options: EventConsumerOptions = {}): Promise<void> {
+    const selection = this.#eventTypes(eventTypes);
+    if (selection === undefined) throw new UtuNotiError("INVALID_ARGUMENT");
+    await this.#configureEvents(this.#consumerName(options.consumerId), selection, options);
+  }
+
+  /** Reads a page without advancing the consumer's recovery checkpoint. */
+  async pullEvents(options: PullEventsOptions = {}): Promise<EventPage> {
+    const { consumerId, eventTypes, cursor, limit } = options;
+    const payload: JsonObject = { consumer_id: this.#consumerName(consumerId) };
+    const selection = this.#eventTypes(eventTypes);
+    if (selection !== undefined) payload.event_types = selection;
+    if (cursor !== undefined) payload.cursor = this.#eventCursor(cursor);
+    if (limit !== undefined) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new UtuNotiError("INVALID_ARGUMENT");
+      payload.limit = limit;
+    }
+    return this.#call("POST", "/v1/events/pull", [200], models.eventPage, options, payload);
+  }
+
+  /** Confirms a complete page after successfully processing its events. */
+  async ackEvents(cursor: string, options: EventConsumerOptions = {}): Promise<void> {
+    return this.#call("POST", "/v1/events/ack", [200], (body) => {
+      if (body.confirmed !== true) throw new TypeError("confirmation");
+    }, options, { consumer_id: this.#consumerName(options.consumerId), cursor: this.#eventCursor(cursor) });
+  }
+
+  async watch(handler: NotificationHandler, options: WatchOptions = {}): Promise<void> {
     if (typeof handler !== "function") throw new UtuNotiError("INVALID_ARGUMENT");
+    const selection = this.#eventTypes(options.eventTypes);
+    const consumerId = selection === undefined && options.consumerId === undefined
+      ? undefined : this.#consumerName(options.consumerId);
     const operation = this.#operation(options);
     let session: Session;
     try {
@@ -475,8 +549,14 @@ export class UtuNotiClient {
     }
     const signal = AbortSignal.any([this.#lifetime.signal, session.controller.signal,
       ...(options.signal ? [options.signal] : [])]);
+    const identity = consumerId === undefined ? session.identity : {
+      ...session.identity,
+      notification_stream_id: JSON.stringify([session.identity.notification_stream_id, consumerId]),
+    };
     return receiveNotifications({
-      handler, signal, identity: session.identity, account: session.account, transport: this.#transport,
+      handler, signal, identity, account: session.account, transport: this.#transport,
+      configure: selection === undefined || consumerId === undefined
+        ? undefined : () => this.#configureEvents(consumerId, selection, { signal }),
       storage: this.#storage, timeoutMs: this.#timeoutMs, queueEvents: this.#queueEvents, queueBytes: this.#queueBytes,
       listSubscriptions: (inner) => this.listSubscriptions({ signal: inner }),
       refill: (channel, inner) => this.#videos(channel, { signal: inner }, true),

@@ -1,21 +1,13 @@
 # utu-noti Rust SDK
 
-For Rust 2024 projects that use Tokio. Use a utu-noti API key to check quota, follow public channels, cache video lists, and receive notifications.
-
-## Install
-
-Download the [Rust SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-rust-0.1.1.zip) from GitHub Releases and extract it. Point your application's `Cargo.toml` to the directory that contains the SDK's `Cargo.toml`.
+For Rust 2024 projects that use Tokio. Use an API key to check quota, follow public channels, cache video lists, and receive notifications. The Cargo package name is `utunoti-sdk`. Import it in Rust as `utunoti_sdk`.
 
 ```toml
 [dependencies]
-utunoti-sdk = { path = "../utunoti-rust-0.1.1" }
+utunoti-sdk = { path = "/path/to/utunoti/sdk/rust" }
 ```
 
-If you cloned the [public repository](https://github.com/utu-noti/utunoti-sdk), you can use `../utunoti-sdk/rust` as the path. The Cargo package name is `utunoti-sdk` and the Rust code uses `utunoti_sdk`.
-
-## Get started
-
-Set `UTUNOTI_BASE_URL` and `UTUNOTI_API_KEY`. The base URL uses HTTPS, with HTTP allowed for loopback testing. Alternatively, configure `base_url`, `api_key`, `cache_dir`, `timeout`, and `requests_per_second` with `Client::builder()`. `UTUNOTI_REQUESTS_PER_SECOND` defaults to 4 requests per second.
+Set `UTUNOTI_BASE_URL` and `UTUNOTI_API_KEY`. Use an HTTPS origin or a loopback HTTP origin for local testing. You can also set `base_url`, `api_key`, `cache_dir`, `timeout`, and `requests_per_second` with `Client::builder()`. The default for `UTUNOTI_REQUESTS_PER_SECOND` is four.
 
 ```rust
 use utunoti_sdk::{Client, Videos};
@@ -34,12 +26,12 @@ async fn check(client: &Client, input: &str) -> utunoti_sdk::Result<()> {
 }
 ```
 
-- `me` verifies the environment, account, and notification stream before the SDK uses the cache. The SDK uses its own SQLite file under `utunoti/rust` in the user's cache directory. Set `UTUNOTI_CACHE_DIR` to choose another directory.
-- `get_account_quota` returns seven fields, `phase`, `window_start`, `reset_at`, `observed_at`, `limit`, `used`, and `remaining`. Errors provide `code` and, when applicable, HTTP `status`, `retry_at`, or `registration_url`.
-- `get_videos` retries at the time recommended by the service. The default overall deadline is 30 seconds, with a maximum of three video list requests. Conditional requests use ETags. The SDK removes cached lists that reach the hard expiration. Overlapping queries on the same `Client` or its clones share in-flight work.
-- REST requests, retries, and WebSocket handshakes wait for a send slot. After verification, clients using the same environment and account share request pacing within a process. Drop a future to cancel the wait. A shared query continues serving the other callers.
+- `me` verifies the environment, account, and notification stream before serving cached data. The Rust SDK stores its SQLite database under `utunoti/rust` in the user cache directory. Set `UTUNOTI_CACHE_DIR` to use a different directory.
+- `get_account_quota` returns `phase`, `window_start`, `reset_at`, `observed_at`, `limit`, `used`, and `remaining`. Errors provide a `code` and, where available, HTTP `status`, `retry_at`, or `registration_url`.
+- `get_videos` follows the service's retry timing. The default operation deadline is 30 seconds, with at most three video list requests. The SDK uses ETags to revalidate and removes cache entries at hard expiry. Overlapping requests on the same `Client` or its clones share in-flight work.
+- REST requests, retries, and WebSocket handshakes are rate-limited before dispatch. Authenticated clients for the same environment and account share a dispatch schedule within the process. Drop an operation future to stop waiting. Other callers can still receive the result of a shared request.
 
-`watch` passes video events to an asynchronous callback in order. Once the callback succeeds, the SDK saves `event_id` and the cursor, then sends an ACK. If a callback fails, call `watch` again to resume. Use `event_id` to deduplicate external writes if an interruption occurs after the write completes and before the cursor is saved. Use `tokio::select!` or abort the running Tokio task to stop listening. Each cache directory allows one active listener per stream. List change events mark the channel cache for refresh.
+`watch` delivers video events in order to an async callback. After the callback succeeds, the SDK saves `event_id` and the cursor, then sends an ACK. If the callback fails, call `watch` again to resume. Use `event_id` to deduplicate external writes in case the write succeeds and the process stops before the cursor is saved. Use `tokio::select!` or abort the Tokio task to stop watching. A cache directory permits one active watcher per notification stream. A list-change event marks the channel's cache for revalidation.
 
 ```rust
 client.watch(|event| async move {
@@ -48,9 +40,22 @@ client.watch(|event| async move {
 }).await?;
 ```
 
-## Test locally
+## Event selection and recovery
 
-Set `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_SMOKE_CHANNEL`, and an isolated `UTUNOTI_CACHE_DIR`. The example subscribes to the specified channel on a test account, reads subscriptions concurrently, retrieves videos and quota, and removes the subscription it created. Set `UTUNOTI_SMOKE_NOTIFY=1` when using the shared WebSocket fixture.
+These APIs are available in Cloud SDK v0.2.0 with a compatible utu-noti service.
+
+`watch_with_options` takes a stable consumer ID and a list of event kinds. Use `Some(vec![EventKind::VideoPublished])` for new videos, add `EventKind::VideoUpdated` for metadata updates, or use `Some(vec![])` to pause video callbacks. An omitted ID uses `default` when you pass event kinds. The service records when each kind is enabled. The SDK saves and acknowledges skipped frames and uses list-change hints to invalidate cached video lists. Supply only `consumer_id` to keep a separate local cursor while watching both video types. This keeps the consumer's recovery selection. The original `watch` continues to deliver new videos and updates. `watch_with_observer` still passes list-change hints to its handler. WebSocket automatically resumes for up to 24 hours and rebuilds video lists if the cursor expires.
+
+`pull_events` reads available events from the past seven days. Start without a cursor to read from the consumer's last confirmed position. The default query selects new videos. Use `event_types` to select updates. A first pull registers the requested types. Later pulls leave that selection in place and return only requested types that are enabled. Use `configure_event_types` to replace a consumer's selection explicitly. A new consumer or newly enabled type starts at the service's current event position. Retain the same consumer ID across restarts. Follow `next_cursor` while `has_more` is true. Use `ack_events` with each page's cursor after processing every event in order, including the final page. The same confirmation can be retried. A read without confirmation can return events again, so key work by `event_id`. Recovery is independent of WebSocket acknowledgements. A `gap` describes unavailable history and gives the earliest available time. Use the video lists to rebuild current state when needed.
+
+```sh
+cargo run --locked --example events -- watch
+cargo run --locked --example events -- pull
+```
+
+## Local verification
+
+Set `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_SMOKE_CHANNEL`, and an isolated `UTUNOTI_CACHE_DIR`. The example follows the specified channel under a test account, runs concurrent subscription lookups, fetches videos and quota, and removes any subscription it created. Set `UTUNOTI_SMOKE_NOTIFY=1` when using the shared WebSocket fixture.
 
 ```sh
 cargo test --locked

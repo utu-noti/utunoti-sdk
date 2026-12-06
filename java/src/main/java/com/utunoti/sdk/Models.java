@@ -17,6 +17,28 @@ public final class Models {
             items = List.copyOf(items);
         }
     }
+    public enum EventType {
+        VIDEO_PUBLISHED("video.published"),
+        VIDEO_UPDATED("video.updated");
+
+        private final String wireName;
+
+        EventType(String wireName) {
+            this.wireName = wireName;
+        }
+
+        String wireName() {
+            return wireName;
+        }
+    }
+
+    public record HistoryGap(String reason, Instant availableSince) {}
+    public record EventPage(List<Event> events, String nextCursor, boolean hasMore, HistoryGap gap) {
+        public EventPage {
+            events = List.copyOf(events);
+        }
+    }
+
     public record Event(String eventId, String type, String channelId, Instant observedAt,
                         String videoId, Instant publishedAt, String listVersion) {}
 }

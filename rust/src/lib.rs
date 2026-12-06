@@ -1,6 +1,7 @@
 //! Async Rust SDK for utu-noti.
 
 mod error;
+mod events;
 mod flight;
 mod models;
 mod pacer;
@@ -24,6 +25,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::error::{Error, Result};
+pub use crate::events::{EventPage, EventRecoveryGap, PullEventsOptions, WatchOptions};
 pub use crate::models::{
     AccountQuota, Channel, Event, EventKind, Identity, RefreshPending, Subscription, Video,
     VideoList, Videos,

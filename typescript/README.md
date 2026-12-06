@@ -1,28 +1,22 @@
 # utu-noti SDK for Node.js
 
-Use a utu-noti API key to retrieve recent videos, manage channel subscriptions, and receive notifications. The JavaScript and TypeScript clients use the same package and require Node.js 22.13 or later.
+Use a utu-noti API key to find recent videos, manage followed channels, and receive notifications. Requires Node.js 22.13 or later. JavaScript and TypeScript use the same package.
 
-## Install and configure
+## Installation and configuration
 
-Download the [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-0.1.1.tgz) from GitHub Releases and install it from your application's directory.
-
-```sh
-npm install ./utunoti-0.1.1.tgz
-```
-
-To build from source, run `npm ci`, `npm test`, and `npm pack` in `typescript/`.
+Download the archive from the [utu-noti Cloud SDK v0.2.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.2.0), then run `npm install ./utunoti-0.2.0.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
 
 | Environment variable | Purpose |
 | --- | --- |
 | `UTUNOTI_API_KEY` | API key created on the utu-noti website. |
-| `UTUNOTI_BASE_URL` | utu-noti API HTTPS origin. The public beta uses `https://utu-noti.com`. HTTP is allowed on loopback only. |
+| `UTUNOTI_BASE_URL` | utu-noti API HTTPS origin. HTTP is allowed for loopback addresses. |
 | `UTUNOTI_REGISTRATION_URL` | Optional. Defaults to `/login` on the API origin. |
-| `UTUNOTI_REQUESTS_PER_SECOND` | Optional. Defaults to 4 requests per second, 250 milliseconds apart. |
+| `UTUNOTI_REQUESTS_PER_SECOND` | Optional. The default is four requests per second, with 250 ms between requests. |
 | `UTUNOTI_CACHE_DIR` | Optional. Local directory for the SQLite cache and notification cursors. Defaults to the current user's cache directory. |
 
-Constructor arguments take precedence over environment variables. REST and WebSocket use the same origin and Bearer API key, and both reject redirects. The package uses Node.js networking and filesystem APIs. The built-in SQLite module may print an experimental feature warning on Node.js 22. [Node.js SQLite documentation](https://nodejs.org/api/sqlite.html)
+Constructor options take precedence over environment variables. REST and WebSocket use the same origin and Bearer API key, and both refuse redirects. The package uses Node.js networking and file APIs. Node.js 22 may warn that its built-in SQLite module is experimental. [Node.js SQLite documentation](https://nodejs.org/api/sqlite.html)
 
-## Query videos and manage subscriptions
+## Querying videos and managing followed channels
 
 ```js
 import { UtuNotiClient } from "utunoti";
@@ -34,7 +28,7 @@ try {
   const channel = await client.resolveChannel("@your-channel");
   const result = await client.getVideos(channel.channel_id);
   if ("code" in result) {
-    console.log("The video list is being refreshed. Try again at", result.retry_at);
+    console.log("The video list is still refreshing. Retry at", result.retry_at);
   } else {
     console.log(identity.account_id, quota.remaining, result.items);
   }
@@ -43,18 +37,18 @@ try {
 }
 ```
 
-- `listSubscriptions()` returns your current channel subscriptions. Use `subscribe(channelId)` and `unsubscribe(channelId)` to add or remove subscriptions.
-- The quota response includes `phase`, `window_start`, `reset_at`, `observed_at`, `limit`, `used`, and `remaining`. The SDK preserves the API's UTC timestamp strings.
-- `getVideos()` uses the local cache after account verification. It revalidates with the ETag after the soft expiration and fetches a new list after the hard expiration. An empty list is valid.
-- Network requests, retries, and WebSocket handshakes wait for a scheduled send slot. Verified clients on the same Node.js thread share pacing when they use the same service environment and account. The lowest rate among those clients applies. The service enforces quota across processes.
-- Pass `{ signal: controller.signal }` to an operation to cancel it. The default `timeoutMs` is 30 seconds and includes queuing and retries. The default `connectTimeoutMs` is 5 seconds. Constructor timeouts are in milliseconds.
-- `UtuNotiError` provides `code`, `status`, `retry_at`, and `registration_url`. Cancellation propagates the caller's `signal.reason`. Safe requests retry according to server guidance and the remaining deadline. A subscription change is sent once.
+- `listSubscriptions()` returns the current list of followed channels. Use `subscribe(channelId)` and `unsubscribe(channelId)` to add and remove subscriptions.
+- The quota response includes `phase`, `window_start`, `reset_at`, `observed_at`, `limit`, `used`, and `remaining`. Timestamps use the API's UTC strings.
+- `getVideos()` uses the local cache after the service verifies the account. The SDK revalidates with an ETag after soft expiry and fetches a fresh list at hard expiry. Empty lists are valid.
+- Network requests, retries, and WebSocket handshakes wait for a dispatch slot. Within one Node.js thread, clients with the same verified service environment and account share a schedule based on the lowest rate configured by those clients. The service enforces quotas across processes.
+- Pass `{ signal: controller.signal }` to cancel an operation. `timeoutMs` defaults to 30 seconds and covers queuing and retries. `connectTimeoutMs` defaults to five seconds. Both constructor options use milliseconds.
+- `UtuNotiError` exposes `code`, `status`, `retry_at`, and `registration_url`. Cancellation propagates the caller's `signal.reason`. The SDK retries safe reads within the remaining deadline according to the server's guidance. It sends each subscribe or unsubscribe request once.
 
 ## Notifications
 
-Follow the channels you want to receive notifications for. `watch(handler, { signal })` calls the handler in event order. After the handler succeeds, the SDK saves the event ID for duplicate detection and the cursor, then sends an ACK. It reconnects using the saved cursor and refreshes the video lists for followed channels if the service reports that the cursor expired. The SDK uses `channel.list_changed` to mark cached lists for refresh. Use `event_id` to make external writes safe to retry. Keep the cache directory to resume after restarting. Each notification stream allows one listener per cache directory at a time.
+Follow the channels you want to watch. `watch(handler, { signal })` calls the handler in order. After the handler succeeds, the SDK saves the event ID and cursor, then sends an ACK. The SDK reconnects from the saved cursor and refreshes the followed channels' video lists when the service reports cursor expiry. It uses `channel.list_changed` to mark a list for revalidation. Use `event_id` to make external operations safe to retry. Keep the cache directory to resume after a restart. A directory permits one watcher per notification stream.
 
-After setting the environment variables, run these commands from the source directory.
+Set the environment variables, then run these commands from the source directory.
 
 ```sh
 npm run build
@@ -62,4 +56,25 @@ node examples/query.mjs @your-channel
 node examples/watch.mjs
 ```
 
-For the local integration test, also set `UTUNOTI_SMOKE_CHANNEL` and `UTUNOTI_CACHE_DIR`, then run `npm run smoke`. The test subscribes to the selected channel and removes the subscription it created when it finishes. Set `UTUNOTI_SMOKE_NOTIFY=1` with a test service that provides notification fixtures to verify reconnection.
+For the local smoke test, also set `UTUNOTI_SMOKE_CHANNEL` and `UTUNOTI_CACHE_DIR`, then run `npm run smoke`. The test temporarily follows the specified channel and removes the subscription if it created it. With a service that supplies test events, set `UTUNOTI_SMOKE_NOTIFY=1` to verify notification reconnection.
+
+
+## Event filtering and recovery
+
+These examples require Cloud SDK v0.2.0 and a compatible utu-noti service.
+
+```js
+await client.watch(handler, { consumerId: "workers", eventTypes: ["video.published"], signal });
+```
+
+- Use a stable consumer ID with 1–64 letters, digits, dots, underscores, or hyphens. The default is `default`. Supplying `eventTypes` saves the selection. Pass `[]` to suppress both video callbacks while continuing to advance the transport cursor and invalidate cached lists.
+- Each newly selected or re-enabled type takes effect after the server's current event position. Reapplying the same selection preserves that position. A legacy watch that omits the event options delivers both video event types. WebSocket reconnects replay up to 24 hours. An expired cursor triggers a recent-list refresh.
+- `pullEvents({ consumerId: "workers", limit: 50 })` reads up to seven days of eligible retained events after activation or confirmed progress. A fresh query defaults to `video.published`. Set `eventTypes: ["video.published", "video.updated"]` to include updates, or select just updates to recover them separately. On first use, pull registers the query's selected types. Later queries use only types already enabled for that consumer. Call `configureEventTypes([...], { consumerId: "workers" })` to change the selection without starting a watcher.
+- The page includes `events`, `next_cursor`, `has_more`, and a nullable `gap`. A `history_unavailable` gap includes `available_since`. Refresh recent lists if the gap affects your application. Use stable `event_id` values for deduplication.
+- After processing the whole page, call `ackEvents(page.next_cursor, { consumerId: "workers" })` if the cursor is present, including on the final page. Unconfirmed events can be read again after restart. A successful confirmation can be retried and only advances recovery for that consumer and queried types. For another page, pass the returned token as `cursor`.
+
+```sh
+node examples/watch.mjs --published-only
+node examples/pull-events.mjs
+node examples/pull-events.mjs --include-updates
+```

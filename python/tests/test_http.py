@@ -327,7 +327,10 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_cli_quota_outputs_json_and_missing_key_guidance(self):
         status, stdout, stderr = await self.cli("quota", key=None)
         self.assertEqual((status, stdout), (1, ""))
-        self.assertIn("API_KEY_REQUIRED", stderr)
+        self.assertIn(
+            "API_KEY_REQUIRED Sign in to utu-noti with Google, create an API key, and set UTUNOTI_API_KEY.",
+            stderr,
+        )
         self.assertIn(REGISTRATION, stderr)
         self.assertEqual(self.core.calls, [("GET", "/v1/me", "")])
 
@@ -357,7 +360,12 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(KEY, stdout)
         status, stdout, stderr = await self.cli("videos")
         self.assertEqual((status, stdout), (2, ""))
-        self.assertTrue(stderr.strip())
+        self.assertIn("Invalid arguments. Use --help to see available commands.", stderr)
+
+        status, stdout, stderr = await self.cli("--help")
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertIn("Query utu-noti video lists and receive notifications", stdout)
+        self.assertIn("Watch for video events", stdout)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX ownership and mode bits")
     async def test_cli_configuration_precedence_and_private_key_file(self):

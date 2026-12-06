@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Request, State, WebSocketUpgrade};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use chrono::{TimeDelta, Utc};
@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
-use utunoti_sdk::{Client, Videos};
+use utunoti_sdk::{Client, EventKind, PullEventsOptions, Videos, WatchOptions};
 
 const CHANNEL: &str = "UC0000000000000000000001";
 const OTHER_CHANNEL: &str = "UC0000000000000000000002";
@@ -41,6 +41,8 @@ struct StateData {
     auth_redirect: AtomicBool,
     resumes: Mutex<Vec<Value>>,
     acks: Mutex<Vec<Value>>,
+    recovery_requests: Mutex<Vec<Value>>,
+    recovery_confirmed: AtomicBool,
 }
 
 struct Fixture {
@@ -132,6 +134,7 @@ async fn rest(State(data): State<Arc<StateData>>, request: Request) -> Response 
             "environment_id": data.environment, "account_id": owner, "notification_stream_id": "stream"
         })).into_response(),
         "/v1/subscriptions" => Json(json!({"items": []})).into_response(),
+        "/v1/events/consumer" | "/v1/events/pull" | "/v1/events/ack" => recovery(&data, owner, request).await,
         "/v1/channels/resolve" => problem(503, "SERVICE_UNAVAILABLE", None),
         "/v1/usage" => {
             let count = data.usage_requests.fetch_add(1, Ordering::SeqCst);
@@ -360,6 +363,9 @@ async fn watch(
         headers.get("authorization").unwrap(),
         "Bearer synthetic-first-credential"
     );
+    if data.behavior.load(Ordering::SeqCst) == 5 {
+        return upgrade.on_upgrade(move |socket| filtered_watch(data, socket));
+    }
     upgrade.on_upgrade(move |mut socket| async move {
         let resume = read_json(&mut socket).await;
         let first = {
@@ -434,13 +440,17 @@ async fn failed_watch_handler_replays_and_list_change_invalidates() {
     let handled = Arc::new(Mutex::new(Vec::new()));
     let restarted = fixture.client(KEY, 100.0, Duration::from_secs(2));
     let delivered = handled.clone();
-    let replay = restarted.watch(move |event| {
-        let delivered = delivered.clone();
-        async move {
-            delivered.lock().unwrap().push(event.event_id);
-            Ok::<(), ()>(())
-        }
-    });
+    let replay = restarted.watch_with_observer(
+        move |event, received_at| {
+            let delivered = delivered.clone();
+            async move {
+                assert!(event.observed_at <= received_at);
+                delivered.lock().unwrap().push(event.event_id);
+                Ok::<(), ()>(())
+            }
+        },
+        |_| {},
+    );
     let confirmed = async {
         while fixture.data.acks.lock().unwrap().len() != 2 {
             sleep(Duration::from_millis(10)).await;
@@ -468,7 +478,393 @@ async fn failed_watch_handler_replays_and_list_change_invalidates() {
             json!({"type":"ack","cursor":"changed"}),
         ]
     );
-    assert_eq!(*handled.lock().unwrap(), ["publication"]);
+    assert_eq!(*handled.lock().unwrap(), ["publication", "change"]);
     assert_eq!(initial, restarted.get_videos(CHANNEL).await.unwrap());
     assert_eq!(fixture.videos()[1].etag.as_deref(), Some(ETAG));
+}
+
+async fn recovery(data: &StateData, owner: &str, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 16_384).await.unwrap();
+    let input: Value = serde_json::from_slice(&body).unwrap();
+    let path = parts.uri.path();
+    data.recovery_requests
+        .lock()
+        .unwrap()
+        .push(json!({"path": path, "body": input}));
+    match (parts.method, path) {
+        (Method::PUT, "/v1/events/consumer") => {
+            let mut enabled = json!({"video.published": "9007199254740992"});
+            if input["event_types"] == json!(["video.published", "video.updated"]) {
+                enabled["video.updated"] = json!("9007199254740996");
+            }
+            Json(json!({
+                "consumer_id": input["consumer_id"], "resume_cursor": "registered",
+                "enabled_after": enabled
+            }))
+            .into_response()
+        }
+        (Method::POST, "/v1/events/pull") => {
+            assert_eq!(input["consumer_id"], "fixture");
+            assert_eq!(input["limit"], 1);
+            let cont =
+                input["cursor"] == "signed-first" || data.recovery_confirmed.load(Ordering::SeqCst);
+            let (id, cursor) = if cont {
+                ("second", "signed-second")
+            } else {
+                ("first", "signed-first")
+            };
+            let now = Utc::now();
+            Json(json!({
+                "events": [{
+                    "type": "video.published", "event_id": id, "channel_id": CHANNEL,
+                    "video_id": "fixture-video", "published_at": now, "observed_at": now
+                }],
+                "next_cursor": cursor, "has_more": !cont,
+                "gap": { "reason": "history_unavailable", "available_since": now - TimeDelta::days(7) }
+            })).into_response()
+        }
+        (Method::POST, "/v1/events/ack") => {
+            if input["consumer_id"] != "fixture"
+                || owner != "a"
+                || input["cursor"] != "signed-first"
+            {
+                return problem(403, "CURSOR_NOT_AUTHORIZED", None);
+            }
+            data.recovery_confirmed.store(true, Ordering::SeqCst);
+            Json(json!({"confirmed": true})).into_response()
+        }
+        _ => problem(405, "METHOD_NOT_ALLOWED", None),
+    }
+}
+
+async fn filtered_watch(data: Arc<StateData>, mut socket: WebSocket) {
+    let resume = read_json(&mut socket).await;
+    let index = {
+        let mut resumes = data.resumes.lock().unwrap();
+        resumes.push(resume.clone());
+        resumes.len()
+    };
+    let cursor = match index {
+        1 => "registered",
+        2 => "hint",
+        _ => panic!("unexpected reconnect"),
+    };
+    assert_eq!(resume, json!({"type":"resume","cursor":cursor}));
+    send_json(&mut socket, json!({"type":"ready","cursor":cursor})).await;
+    match index {
+        1 => {
+            deliver_event(
+                &data,
+                &mut socket,
+                "skip",
+                "video.updated",
+                "9007199254740993",
+                true,
+            )
+            .await;
+            deliver_event(
+                &data,
+                &mut socket,
+                "hint",
+                "channel.list_changed",
+                "9007199254740994",
+                true,
+            )
+            .await;
+            deliver_event(
+                &data,
+                &mut socket,
+                "published",
+                "video.published",
+                "9007199254740995",
+                false,
+            )
+            .await;
+            assert!(!matches!(socket.recv().await, Some(Ok(Message::Text(_)))));
+        }
+        2 => {
+            deliver_event(
+                &data,
+                &mut socket,
+                "published",
+                "video.published",
+                "9007199254740995",
+                true,
+            )
+            .await;
+            deliver_event(
+                &data,
+                &mut socket,
+                "activation",
+                "video.updated",
+                "9007199254740996",
+                true,
+            )
+            .await;
+            deliver_event(
+                &data,
+                &mut socket,
+                "updated",
+                "video.updated",
+                "9007199254740997",
+                true,
+            )
+            .await;
+            while socket.recv().await.is_some_and(|message| message.is_ok()) {}
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn deliver_event(
+    data: &StateData,
+    socket: &mut WebSocket,
+    id: &str,
+    kind: &str,
+    seq: &str,
+    expect_ack: bool,
+) {
+    let now = Utc::now();
+    send_json(
+        socket,
+        json!({
+            "type": "event", "cursor": id, "sequence": seq,
+            "event": {"type":kind, "channel_id":CHANNEL, "event_id":id,
+                      "observed_at":now, "video_id":"fixture-video", "published_at": now,
+                      "list_version":"changed"}
+        }),
+    )
+    .await;
+    if expect_ack {
+        let ack = read_json(socket).await;
+        assert_eq!(ack, json!({"type":"ack","cursor":id}));
+        data.acks.lock().unwrap().push(ack);
+    }
+}
+
+#[tokio::test]
+async fn filtered_watch_skips_before_activation_and_resumes_failed_callback() {
+    let fixture = Fixture::start().await;
+    fixture.data.behavior.store(5, Ordering::SeqCst);
+    let client = fixture.client(KEY, 100.0, Duration::from_secs(5));
+    client.get_videos(CHANNEL).await.unwrap();
+    let options = |event_types| WatchOptions {
+        consumer_id: Some("fixture".into()),
+        event_types: Some(event_types),
+    };
+    let failed = client.watch_with_options(
+        options(vec![EventKind::VideoPublished]),
+        |event| async move {
+            assert_eq!(event.event_id, "published");
+            Err::<(), _>("fixture failure")
+        },
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), failed)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "HANDLER_ERROR"
+    );
+
+    let restarted = fixture.client(KEY, 100.0, Duration::from_secs(5));
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let delivered = handled.clone();
+    let replay = restarted.watch_with_options(
+        options(vec![EventKind::VideoPublished, EventKind::VideoUpdated]),
+        move |event| {
+            let delivered = delivered.clone();
+            async move {
+                delivered.lock().unwrap().push(event.event_id);
+                Ok::<(), ()>(())
+            }
+        },
+    );
+    let confirmed = async {
+        while fixture.data.acks.lock().unwrap().len() != 5 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = replay => panic!("watch ended: {result:?}"),
+            () = confirmed => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*handled.lock().unwrap(), ["published", "updated"]);
+    assert_eq!(
+        *fixture.data.recovery_requests.lock().unwrap(),
+        [
+            json!({"path":"/v1/events/consumer","body":{"consumer_id":"fixture","event_types":["video.published"]}}),
+            json!({"path":"/v1/events/consumer","body":{"consumer_id":"fixture","event_types":["video.published","video.updated"]}})
+        ]
+    );
+    restarted.get_videos(CHANNEL).await.unwrap();
+    assert_eq!(fixture.videos()[1].etag.as_deref(), Some(ETAG));
+}
+
+#[tokio::test]
+async fn active_recovery_repeats_unconfirmed_pages_and_checks_ack_scope() {
+    let fixture = Fixture::start().await;
+    let client = fixture.client(KEY, 100.0, Duration::from_secs(4));
+    let options = PullEventsOptions {
+        consumer_id: Some("fixture".into()),
+        limit: Some(1),
+        ..PullEventsOptions::default()
+    };
+    let first = client.pull_events(options.clone()).await.unwrap();
+    assert!(first.has_more);
+    assert_eq!(first.events[0].event_id, "first");
+    assert_eq!(first.gap.unwrap().reason, "history_unavailable");
+    let cursor = first.next_cursor.unwrap();
+    let second = client
+        .pull_events(PullEventsOptions {
+            cursor: Some(cursor.clone()),
+            ..options.clone()
+        })
+        .await
+        .unwrap();
+    assert!(!second.has_more);
+    assert_eq!(second.events[0].event_id, "second");
+    assert!(second.next_cursor.is_some());
+
+    let restarted = fixture.client(ROTATED, 100.0, Duration::from_secs(4));
+    assert_eq!(
+        restarted.pull_events(options.clone()).await.unwrap().events[0].event_id,
+        "first"
+    );
+    let outsider = fixture.client(OTHER, 100.0, Duration::from_secs(4));
+    assert_eq!(
+        outsider
+            .ack_events(Some("fixture"), &cursor)
+            .await
+            .unwrap_err()
+            .status,
+        Some(403)
+    );
+    assert_eq!(
+        client
+            .ack_events(Some("wrong"), &cursor)
+            .await
+            .unwrap_err()
+            .status,
+        Some(403)
+    );
+    restarted
+        .ack_events(Some("fixture"), &cursor)
+        .await
+        .unwrap();
+    restarted
+        .ack_events(Some("fixture"), &cursor)
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.pull_events(options).await.unwrap().events[0].event_id,
+        "second"
+    );
+    let requests = fixture.data.recovery_requests.lock().unwrap();
+    assert_eq!(
+        requests[0]["body"],
+        json!({"consumer_id": "fixture", "limit": 1})
+    );
+    assert_eq!(
+        requests[1]["body"],
+        json!({"consumer_id": "fixture", "limit": 1, "cursor": "signed-first"})
+    );
+    assert_eq!(requests[5], requests[6]);
+}
+
+#[tokio::test]
+#[ignore = "requires the local Core recovery harness"]
+async fn recovery_fixture_cli() {
+    let client = Client::builder().build().unwrap();
+    let action = std::env::var("UTUNOTI_EVENT_ACTION").unwrap();
+    let consumer_id = std::env::var("UTUNOTI_EVENT_CONSUMER")
+        .ok()
+        .filter(|id| !id.is_empty());
+    let cursor = std::env::var("UTUNOTI_EVENT_CURSOR")
+        .ok()
+        .filter(|cursor| !cursor.is_empty());
+    let response = match action.as_str() {
+        "pull" => {
+            let event_types = std::env::var("UTUNOTI_EVENT_TYPES").ok().map(|types| {
+                types
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(|name| serde_json::from_value(json!(name)).unwrap())
+                    .collect()
+            });
+            let limit = std::env::var("UTUNOTI_EVENT_LIMIT")
+                .ok()
+                .filter(|limit| !limit.is_empty())
+                .map(|limit| limit.parse().unwrap());
+            client.pull_events(PullEventsOptions { consumer_id, event_types, cursor, limit }).await
+                .map(|page| json!({
+                    "event_ids": page.events.iter().map(|event| &event.event_id).collect::<Vec<_>>(),
+                    "next_cursor": page.next_cursor,
+                    "has_more": page.has_more,
+                    "gap": page.gap.map(|gap| json!({"reason":gap.reason,"available_since":gap.available_since}))
+                }))
+        }
+        "ack" => client
+            .ack_events(
+                consumer_id.as_deref(),
+                cursor.as_deref().unwrap_or_default(),
+            )
+            .await
+            .map(|()| json!({"confirmed": true})),
+        _ => panic!("unknown fixture action"),
+    };
+    let response =
+        response.unwrap_or_else(|error| json!({"error": error.code, "status": error.status}));
+    println!("RECOVERY_FIXTURE {response}");
+}
+
+#[tokio::test]
+async fn named_watch_without_selection_keeps_recovery_settings_and_legacy_cursor() {
+    let fixture = Fixture::start().await;
+    let client = fixture.client(KEY, 100.0, Duration::from_secs(4));
+    let error = timeout(
+        Duration::from_secs(4),
+        client.watch_with_options(
+            WatchOptions {
+                consumer_id: Some("fixture".into()),
+                event_types: None,
+            },
+            |event| async move {
+                assert_eq!(event.event_id, "publication");
+                Err::<(), _>("fixture callback failure")
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.code, "HANDLER_ERROR");
+    let legacy = client.watch(|_| async { Ok::<(), ()>(()) });
+    let confirmed = async {
+        while fixture.data.acks.lock().unwrap().len() != 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(4), async {
+        tokio::select! {
+            result = legacy => panic!("legacy watch ended: {result:?}"),
+            () = confirmed => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *fixture.data.resumes.lock().unwrap(),
+        [
+            json!({"type":"resume", "cursor":null}),
+            json!({"type":"resume", "cursor":null})
+        ]
+    );
+    assert!(fixture.data.recovery_requests.lock().unwrap().is_empty());
 }

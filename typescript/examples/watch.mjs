@@ -4,6 +4,8 @@ const controller = new AbortController();
 const interrupt = () => controller.abort();
 process.once("SIGINT", interrupt);
 
+const publishedOnly = process.argv.includes("--published-only");
+const selection = publishedOnly ? { eventTypes: ["video.published"], consumerId: "example" } : {};
 const client = new UtuNotiClient();
 try {
   await client.watch((event, signal) => {
@@ -14,7 +16,7 @@ try {
         else resolve();
       });
     });
-  }, { signal: controller.signal });
+  }, { signal: controller.signal, ...selection });
 } catch (error) {
   if (!controller.signal.aborted) {
     if (!(error instanceof UtuNotiError)) throw error;

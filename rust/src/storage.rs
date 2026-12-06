@@ -189,7 +189,12 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn lock_stream(&self, identity: Identity) -> Result<Stream> {
+    pub(crate) async fn lock_stream(
+        &self,
+        mut identity: Identity,
+        consumer_id: Option<&str>,
+    ) -> Result<Stream> {
+        let consumer_id = consumer_id.map(str::to_owned);
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let directory = &store.0.directory;
@@ -204,6 +209,12 @@ impl Store {
                     Error::storage()
                 }
             })?;
+            if let Some(consumer_id) = consumer_id {
+                // Keep the stream-wide lock and isolate the consumer's local cursor.
+                let key = (identity.notification_stream_id.as_str(), consumer_id);
+                let key = serde_json::to_vec(&key).map_err(|_| Error::storage())?;
+                identity.notification_stream_id = format!("\0consumer:{:x}", Sha256::digest(key));
+            }
             Ok(Stream {
                 identity,
                 store,

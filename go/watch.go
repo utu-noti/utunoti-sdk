@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -19,22 +20,30 @@ const (
 )
 
 type wireMessage struct {
-	Type   string  `json:"type"`
-	Cursor *string `json:"cursor"`
-	Event  *Event  `json:"event,omitempty"`
+	Type     string  `json:"type"`
+	Cursor   *string `json:"cursor"`
+	Event    *Event  `json:"event,omitempty"`
+	Sequence string  `json:"sequence,omitempty"`
 }
 
 type reconnect struct {
 	retry time.Time
 }
 
-func (reconnect) Error() string { return "utu-noti: notification connection interrupted" }
+func (reconnect) Error() string { return "utunoti: notification connection interrupted" }
 
 // Watch consumes hosted notifications in order until ctx is cancelled or an
 // unrecoverable error occurs. A handler must finish successfully before its
 // event is saved and ACKed. Handlers should honor ctx and be idempotent by EventID.
 func (c *Client) Watch(ctx context.Context, handler func(context.Context, Event) error) error {
-	if handler == nil {
+	return c.WatchWithOptions(ctx, WatchOptions{}, handler)
+}
+
+// WatchWithOptions selects which video events reach the callback. It continues
+// to save and ACK skipped events and invalidate cached lists on list changes.
+func (c *Client) WatchWithOptions(ctx context.Context, options WatchOptions, handler func(context.Context, Event) error) error {
+	id := consumerID(options.ConsumerID)
+	if handler == nil || !consumerPattern.MatchString(id) || !validEventTypes(options.EventTypes) {
 		return sdkError("INVALID_ARGUMENT")
 	}
 	ctx, done := c.operation(ctx, false)
@@ -52,6 +61,29 @@ func (c *Client) Watch(ctx context.Context, handler func(context.Context, Event)
 	tracked, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(auth.lifetime, cancel)
 	defer func() { stop(); cancel() }()
+
+	streamID := auth.identity
+	if options.ConsumerID != "" || options.EventTypes != nil {
+		// Keep the stream-wide lock and isolate the consumer's local cursor.
+		streamID.NotificationStreamID = "\x00consumer:" + digest(streamID.NotificationStreamID, id)
+	}
+	var selection *eventSelection
+	if options.EventTypes != nil {
+		configured, err := c.registerEventConsumer(tracked, id, options.EventTypes)
+		if err != nil {
+			return err
+		}
+		selection = &configured
+		state, err := c.store.readStream(tracked, streamID, c.clock())
+		if err != nil {
+			return err
+		}
+		if state.Cursor == "" && !state.Rebuilding {
+			if err := c.store.saveStream(tracked, streamID, c.clock(), selection.resumeCursor, false, ""); err != nil {
+				return err
+			}
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		if err := context.Cause(auth.lifetime); err != nil {
 			return err
@@ -63,7 +95,7 @@ func (c *Client) Watch(ctx context.Context, handler func(context.Context, Event)
 		ws, err := c.connect(tracked, &auth.account.gate)
 		if err == nil {
 			immediate := false
-			immediate, err = c.connected(tracked, auth, ws, handler)
+			immediate, err = c.connected(tracked, streamID, ws, selection, handler)
 			_ = ws.Close()
 			if immediate {
 				attempt = 0
@@ -153,7 +185,7 @@ func (c *Client) connect(ctx context.Context, gate *gate) (*websocket.Conn, erro
 	return nil, c.problem(response{status: resp.StatusCode, headers: resp.Header, body: body})
 }
 
-func (c *Client) connected(ctx context.Context, auth *authorization, ws *websocket.Conn, handler func(context.Context, Event) error) (bool, error) {
+func (c *Client) connected(ctx context.Context, id Identity, ws *websocket.Conn, selection *eventSelection, handler func(context.Context, Event) error) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })
@@ -165,7 +197,7 @@ func (c *Client) connected(ctx context.Context, auth *authorization, ws *websock
 		}
 		return ws.WriteControl(websocket.PongMessage, []byte(payload), time.Now().Add(5*time.Second))
 	})
-	state, err := c.store.readStream(ctx, auth.identity, c.clock())
+	state, err := c.store.readStream(ctx, id, c.clock())
 	if err != nil {
 		return false, err
 	}
@@ -185,7 +217,7 @@ func (c *Client) connected(ctx context.Context, auth *authorization, ws *websock
 		return false, err
 	}
 	if initial.Type == "resume_unavailable" {
-		err := c.store.saveStream(ctx, auth.identity, c.clock(), "", true, "")
+		err := c.store.saveStream(ctx, id, c.clock(), "", true, "")
 		return err == nil && cursor != "", err
 	}
 	if initial.Type != "ready" || initial.Cursor == nil || *initial.Cursor == "" ||
@@ -194,9 +226,9 @@ func (c *Client) connected(ctx context.Context, auth *authorization, ws *websock
 	}
 	anchor := *initial.Cursor
 	if state.Rebuilding {
-		err = c.store.saveStream(ctx, auth.identity, c.clock(), "", true, anchor)
+		err = c.store.saveStream(ctx, id, c.clock(), "", true, anchor)
 	} else {
-		err = c.store.saveStream(ctx, auth.identity, c.clock(), anchor, false, "")
+		err = c.store.saveStream(ctx, id, c.clock(), anchor, false, "")
 	}
 	if err != nil {
 		return false, err
@@ -216,7 +248,7 @@ func (c *Client) connected(ctx context.Context, auth *authorization, ws *websock
 		if err := c.rebuild(ctx); err != nil {
 			return false, c.readFailure(ctx, readResult, err)
 		}
-		if err := c.store.saveStream(ctx, auth.identity, c.clock(), anchor, false, ""); err != nil {
+		if err := c.store.saveStream(ctx, id, c.clock(), anchor, false, ""); err != nil {
 			return false, c.readFailure(ctx, readResult, err)
 		}
 	}
@@ -226,7 +258,7 @@ func (c *Client) connected(ctx context.Context, auth *authorization, ws *websock
 			return false, c.readFailure(ctx, readResult, ctx.Err())
 		case entry := <-queued:
 			bytes.Add(-int64(entry.size))
-			if err := c.consume(ctx, auth.identity, ws, entry.wire, handler); err != nil {
+			if err := c.consume(ctx, id, ws, entry.wire, selection, handler); err != nil {
 				return false, c.readFailure(ctx, readResult, err)
 			}
 		}
@@ -315,14 +347,23 @@ func (c *Client) readEvents(ctx context.Context, ws *websocket.Conn, queued chan
 	}
 }
 
-func (c *Client) consume(ctx context.Context, id Identity, ws *websocket.Conn, frame wireMessage, handler func(context.Context, Event) error) error {
+func (c *Client) consume(ctx context.Context, id Identity, ws *websocket.Conn, frame wireMessage, selection *eventSelection, handler func(context.Context, Event) error) error {
 	event := *frame.Event
 	state, err := c.store.readStream(ctx, id, c.clock())
 	if err != nil {
 		return err
 	}
 	_, duplicate := state.Seen[event.EventID]
-	if !duplicate && event.Type != ChannelListChanged {
+	deliver := event.Type != ChannelListChanged
+	if selection != nil {
+		sequence, err := strconv.ParseUint(frame.Sequence, 10, 64)
+		if err != nil || sequence == 0 {
+			return protocol(0)
+		}
+		boundary, enabled := selection.enabledAfter[event.Type]
+		deliver = enabled && sequence > boundary
+	}
+	if !duplicate && deliver {
 		if err := handler(ctx, event); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

@@ -1,30 +1,10 @@
 # utu-noti Go SDK
 
-Use Go 1.22 or later to look up your account and video list quota, manage channel subscriptions, and receive notifications.
+Use Go 1.22 or later to look up your account, video list quota, channels, and subscriptions, and receive notifications over WebSocket. The module path is `github.com/utu-noti/utunoti-sdk/go`. Run `go test ./...` from this directory. Install the public module with `go get github.com/utu-noti/utunoti-sdk/go@v0.2.0`.
 
-## Install
+## Connecting
 
-Run this command from your Go project to install the module from the public repository.
-
-```sh
-go get github.com/utu-noti/utunoti-sdk/go@v0.1.1
-```
-
-This version uses the repository tag `go/v0.1.1`.
-
-You can also extract the [Go SDK source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-go-0.1.1.zip) and point your application's `go.mod` to the extracted directory that contains the SDK's `go.mod`.
-
-```go
-require github.com/utu-noti/utunoti-sdk/go v0.1.1
-
-replace github.com/utu-noti/utunoti-sdk/go => ../utunoti-go-0.1.1
-```
-
-Use `import utunoti "github.com/utu-noti/utunoti-sdk/go"` in your code. Run `go test ./...` to test the SDK from source.
-
-## Connect
-
-Create an API key on the [utu-noti account page](https://utu-noti.com/dashboard/keys). The SDK reads `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_CACHE_DIR`, and `UTUNOTI_REQUESTS_PER_SECOND`. Use `Options` to override them. API URLs use HTTPS. For local development, HTTP is allowed on loopback only. HTTP and WebSocket both reject redirects and send the API key in the Bearer authorization header.
+Create an API key in your [utu-noti](https://utu-noti.com/) account. The SDK reads `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_CACHE_DIR`, and `UTUNOTI_REQUESTS_PER_SECOND`. Use `Options` to override these settings. The API URL uses HTTPS. HTTP is allowed for local loopback testing. Both HTTP and WebSocket disable redirects and send the key in a Bearer authorization header.
 
 ```go
 client, err := utunoti.New(utunoti.Options{})
@@ -55,17 +35,30 @@ if err != nil {
 fmt.Println(len(list.Items))
 ```
 
-## Rate limits and local state
+## Rate limiting and local state
 
-- The default rate is 4 requests per second with at least 250 milliseconds between sends. This applies to the first REST identity check, reads, writes, retries, and WebSocket handshakes. Verified clients with the same environment and account share pacing within a Go process. `Me` identifies the account when a client uses new credentials. The service enforces quota across processes.
-- Use `context.Context` for cancellation and deadlines. Queuing counts toward the operation deadline. An operation defaults to 30 seconds, with a 5-second connection timeout. Video queries send at most three requests and honor `Retry-After` and `retry_at`. `Follow` and `Unfollow` are sent once.
-- The video cache is scoped to the environment, account, and channel. The SDK serves cached lists until the soft expiration, revalidates with `ETag`, and removes the cached body at the hard expiration. Concurrent queries on the same client share an in-flight request. Other callers can still receive its result when one caller cancels.
-- `Watch(ctx, handler)` processes video events in order. After a successful callback, it saves the cursor and event ID and sends an ACK. Use the event ID to deduplicate external writes. List changes mark the cache for revalidation. If the replay window expires, the SDK rebuilds lists for the subscribed channels. Each cache directory allows one listener per notification stream.
-- Use `errors.As` to identify `*utunoti.Error` or `*utunoti.RefreshPending`. Use `errors.Is` to identify standard context cancellation and deadline errors.
+- The default rate is four requests per second, with at least 250 ms between requests. This applies to initial authentication, REST reads and writes, retries, and WebSocket handshakes. In one Go process, SDK clients for the same verified environment and account share a dispatch schedule. New credentials are associated with that schedule after `Me` verifies them. The service enforces quotas across processes.
+- Use `context.Context` for cancellation and deadlines. Queue time counts toward the operation deadline. The defaults are 30 seconds per operation and five seconds to connect. Video list requests allow up to three attempts and respect `Retry-After` and `retry_at`. `Follow` and `Unfollow` do not retry automatically.
+- Video cache entries are scoped by environment, account, and channel. Use cached data until soft expiry, revalidate with an `ETag` after soft expiry, and remove the body at hard expiry. Concurrent video list calls on the same client share in-flight work. Canceling one call leaves other callers waiting for the same result.
+- `Watch(ctx, handler)` delivers video events in order. After the handler succeeds, the SDK saves the cursor and event ID and sends an ACK. Use the event ID to deduplicate external side effects. List changes mark cached results for revalidation. If the replay window expires, the SDK uses the subscription list to rebuild the video lists. A cache directory permits one consumer per notification stream.
+- Use `errors.As` to recognize `*utunoti.Error` and `*utunoti.RefreshPending`. Use `errors.Is` with standard context errors to detect cancellation and deadlines.
+
+## Event selection and recovery
+
+These APIs are available in Cloud SDK v0.2.0 with a compatible utu-noti service.
+
+`WatchWithOptions` takes a stable `ConsumerID` and an `EventTypes` slice. Use `[]string{utunoti.VideoPublished}` to receive only new videos, add `utunoti.VideoUpdated` to receive metadata updates, or use an empty slice to pause video callbacks. An omitted ID uses `default` when you pass event types. Each type starts at its server-recorded activation position. The watcher saves and acknowledges skipped frames and uses list-change hints to invalidate cached video lists. Supply only `ConsumerID` to keep a separate local cursor while watching both video types. This keeps the consumer's recovery selection. The original `Watch` continues to deliver new videos and updates. WebSocket automatically resumes for up to 24 hours and rebuilds video lists if the cursor expires.
+
+`PullEvents` reads available events from the past seven days. Start without a cursor to read from the consumer's last confirmed position. The default query selects new videos. Use `EventTypes` to select updates. A first pull registers the requested types. Later pulls leave that selection in place and return only requested types that are enabled. Use `ConfigureEventTypes` to replace a consumer's selection explicitly. A new consumer or newly enabled type starts at the service's current event position. Retain the same consumer ID across restarts. Follow `NextCursor` while `HasMore` is true. Use `AckEvents` with each page's cursor after processing every event in order, including the final page. The same confirmation can be retried. A read without confirmation can return events again, so key work by `EventID`. Recovery is independent of WebSocket acknowledgements. `Gap` indicates unavailable history and gives the earliest available time. Use the video lists to rebuild current state when needed.
+
+```sh
+go run ./examples/events watch
+go run ./examples/events pull
+```
 
 ## Local integration example
 
-Start the local test service, then set these environment variables.
+Start the project's local test service, then set the following environment variables.
 
 ```sh
 export UTUNOTI_BASE_URL=http://127.0.0.1:8080
@@ -75,4 +68,4 @@ export UTUNOTI_CACHE_DIR="$(mktemp -d)"
 go run ./examples/smoke
 ```
 
-The example checks quota, resolves a channel, subscribes, performs concurrent reads, retrieves recent videos, and removes the subscription it created. Set `UTUNOTI_SMOKE_NOTIFY=1` with the shared notification test service to verify WebSocket resume and duplicate handling.
+The example checks quota, resolves and follows a channel, runs concurrent reads, fetches recent videos, and removes any subscription it created. Set `UTUNOTI_SMOKE_NOTIFY=1` with the shared notification fixture to verify WebSocket resumption and deduplication.

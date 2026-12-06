@@ -1,33 +1,6 @@
 # utu-noti PHP SDK
 
-Requires PHP 8.2 or later, Composer, and the cURL, PDO, and PDO SQLite extensions. [Download the PHP SDK 0.1.1](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-php-0.1.1.zip) from GitHub Releases.
-
-## Install
-
-Extract the archive, open the `utunoti-php-0.1.1` directory, and run `composer install`. Load `vendor/autoload.php` from that directory in your application. When installing from source, run the same command in `php/`.
-
-If Composer already manages your application, extract the SDK to `packages/utunoti-php-0.1.1` in your application and merge these settings into its `composer.json`.
-
-```json
-{
-  "repositories": [
-    {
-      "type": "path",
-      "url": "packages/utunoti-php-0.1.1",
-      "options": {
-        "versions": {"utunoti/sdk": "0.1.1"},
-        "symlink": false
-      }
-    }
-  ]
-}
-```
-
-Run `composer require utunoti/sdk:0.1.1` to install it. Your application can load `UtuNoti\Client` through its existing Composer autoloader.
-
-## Get started
-
-Create an SDK key on your utu-noti account page. Store the key in your application's private configuration and specify the service URL and a writable local cache directory.
+Requires PHP 8.2 or later, Composer, cURL, and PDO SQLite. Run `composer install` in this directory, then load the Composer autoloader from your application.
 
 ```php
 use UtuNoti\Client;
@@ -42,10 +15,56 @@ if (($videos['code'] ?? null) === 'LIST_REFRESH_PENDING') {
 }
 ```
 
-- `me()` verifies the service environment and account. Use `subscribe()`, `listSubscriptions()`, and `unsubscribe()` to manage subscriptions. A quota query returns the current limit, usage, remaining requests, and UTC timestamps without consuming video list quota.
-- The SDK defaults to 4 requests per second. Use the `requestsPerSecond` constructor argument to change it. Time spent waiting to send counts toward the deadline. PHP processes that share a cache directory use the same request pacing after identity verification for a given service environment and account. The service enforces the total quota across hosts.
-- The SDK serves valid video lists from local SQLite and sends the ETag when revalidation is needed. After a `202`, it retries according to `retry_at` or `Retry-After`, up to three attempts. Retryable network failures and temporary `503` responses are also subject to the query deadline.
-- Use `watch($handler, $shouldStop)` in a long-running CLI worker. After the handler returns successfully, the SDK saves the event ID and cursor and sends an ACK. It uses the saved cursor after disconnection and resynchronizes followed channel lists if that cursor expires. Keep handlers short. Queue longer work in the application so the worker can continue handling heartbeats.
-- `ApiError` provides `errorCode`, HTTP `status`, and, where applicable, `retryAt` and the registration URL. Keep the key out of application output. Connections use HTTPS or WSS, and local loopback tests may use HTTP.
+- `me()` verifies the service environment and account. Use `subscribe()`, `listSubscriptions()`, and `unsubscribe()` to manage followed channels. The quota lookup returns the current limit, usage, remaining requests, and UTC timestamps. The lookup does not count toward the video list quota.
+- The default is four requests per second. Set the `requestsPerSecond` constructor argument to adjust it. Queue time counts toward the deadline. After authentication, PHP processes that use the same cache directory share a dispatch schedule for each service environment and account. The service enforces the overall quota across hosts.
+- Read valid video lists directly from local SQLite. The SDK sends an ETag when it needs to revalidate. On `202`, it follows `retry_at` or `Retry-After`. Video list requests allow up to three attempts. Retries for transient network errors and temporary `503` responses are subject to the same deadline.
+- `watch($handler, $shouldStop)` is designed for long-running CLI workers. After the callback returns successfully, the SDK saves the event ID and cursor and sends an ACK. It reconnects from the saved cursor and rebuilds followed channels' video lists if the cursor expires. Keep callbacks short. Queue slow application work so the worker can continue processing heartbeats.
+- `ApiError` exposes `errorCode`, the HTTP `status`, and, where available, `retryAt` and the sign-up URL. Keep API keys out of program output. Connections use HTTPS or WSS. HTTP is allowed for loopback testing.
 
-`examples/smoke.php` uses `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_SMOKE_CHANNEL`, and `UTUNOTI_CACHE_DIR`. See the [shared SDK smoke tests](../README.md#test-the-sdk).
+## Event selection and seven-day recovery
+
+The filtered watch and recovery methods are available in Cloud SDK v0.2.0 with a compatible utu-noti service.
+
+```php
+$client->watch(
+    static function (array $event): void {
+        echo $event['event_id'], PHP_EOL;
+    },
+    eventTypes: [Client::VIDEO_PUBLISHED],
+    consumerId: 'video-worker',
+);
+```
+
+Omitting watch event types preserves callbacks for both new videos and updates. A named consumer can keep a separate local checkpoint with this behavior. Pass an empty list to pause both callbacks. The server saves the explicit selection by account, notification stream, and consumer. Newly enabled types start at the server's current sequence. Restarting with the same selection keeps the original boundaries and resumes from the local checkpoint. List changes still invalidate cached videos. Skipped events are acknowledged, and failed callbacks leave the event available for WebSocket replay.
+
+```php
+$cursor = null;
+do {
+    $page = $client->pullEvents(
+        [Client::VIDEO_PUBLISHED, Client::VIDEO_UPDATED],
+        cursor: $cursor,
+        limit: 50,
+        consumerId: 'video-worker',
+    );
+    if ($page['gap'] !== null) {
+        fwrite(STDERR, "History available since " . $page['gap']['available_since'] . PHP_EOL);
+    }
+    foreach ($page['events'] as $event) {
+        echo $event['event_id'], PHP_EOL; // Replace with durable, idempotent processing.
+    }
+    $cursor = $page['next_cursor'];
+    if ($cursor !== null) {
+        $client->ackEvents($cursor, 'video-worker');
+    }
+} while ($page['has_more']);
+```
+
+A new pull query defaults to published videos. A consumer's first pull can register the requested types. Later pulls query the requested types that are already enabled. Call `configureEventTypes()` to change a consumer's selection without a watcher, then request the types you want to retrieve. Confirm completed pages in order. You can retry acknowledgment with the same cursor. Restart a pull without a cursor to continue from confirmed progress, which remains separate from the WebSocket cursor. Use `event_id` to avoid duplicate side effects.
+
+Automatic WebSocket replay covers up to 24 hours. Explicit pulls can recover up to seven days of retained, authorized events. If `gap` is present, consider rebuilding your current view with `listSubscriptions()` and `getVideos()`. The rebuild refreshes your current view of each channel.
+
+Run `php examples/event_recovery.php watch` or `php examples/event_recovery.php pull` against a matching service with `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, and `UTUNOTI_CACHE_DIR` configured.
+
+## Local integration
+
+`examples/smoke.php` reads `UTUNOTI_BASE_URL`, `UTUNOTI_API_KEY`, `UTUNOTI_SMOKE_CHANNEL`, and `UTUNOTI_CACHE_DIR`. See [shared smoke tests](../README.md) for instructions.

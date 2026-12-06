@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import os
@@ -14,7 +14,7 @@ import aiohttp
 
 from . import models
 from .errors import UtuNotiError
-from .models import Event, Identity, RefreshPending
+from .models import Event, EventType, Identity, RefreshPending
 from .storage import StreamState
 
 if TYPE_CHECKING:
@@ -60,6 +60,7 @@ class _Queued:
     cursor: str
     event: Event
     size: int
+    deliver: bool
 
 
 class _Buffer:
@@ -125,6 +126,7 @@ async def _send(ws: aiohttp.ClientWebSocketResponse, frame: dict) -> None:
 
 async def _reader(
     client: UtuNotiClient, ws: aiohttp.ClientWebSocketResponse, buffer: _Buffer,
+    enabled_after: dict[str, int] | None,
 ) -> None:
     while True:
         body, size = await _message(client, ws)
@@ -133,9 +135,14 @@ async def _reader(
                 raise ValueError("message type")
             cursor = models.field(body, "cursor")
             event = models.event(models.object_value(body.get("event")))
+            deliver = True
+            if enabled_after is not None and event.type != "channel.list_changed":
+                position = models.event_sequence(body.get("sequence"))
+                boundary = enabled_after.get(event.type)
+                deliver = boundary is not None and position > boundary
         except ValueError:
             raise UtuNotiError("PROTOCOL_ERROR") from None
-        buffer.put(_Queued(cursor, event, size))
+        buffer.put(_Queued(cursor, event, size, deliver))
 
 
 _TRANSIENT = {"NETWORK_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE", "LIST_RATE_LIMIT"}
@@ -183,7 +190,7 @@ async def _consume(
         if not duplicate:
             if event.type == "channel.list_changed":
                 invalidate = event.channel_id
-            else:
+            elif entry.deliver:
                 try:
                     await handler(event)
                 except Exception:
@@ -197,6 +204,7 @@ async def _consume(
 async def _connected(
     client: UtuNotiClient, identity: Identity, ws: aiohttp.ClientWebSocketResponse,
     handler: Callable[[Event], Awaitable[None]], auth_revision: int,
+    enabled_after: dict[str, int] | None,
 ) -> bool:
     store = client._store
     state = await store.call(store.stream_state, identity)
@@ -221,7 +229,7 @@ async def _connected(
     state = StreamState(None, True, cursor) if state.rebuilding else StreamState(cursor, False, None)
     await store.call(store.set_stream, identity, state)
     buffer = _Buffer(client._queue_events, client._queue_bytes)
-    reader = asyncio.create_task(_reader(client, ws, buffer))
+    reader = asyncio.create_task(_reader(client, ws, buffer, enabled_after))
     consumer = asyncio.create_task(
         _consume(client, identity, ws, buffer, handler, state.anchor, auth_revision),
     )
@@ -243,7 +251,7 @@ async def _connected(
 
 async def _run_watch(
     client: UtuNotiClient, identity: Identity, handler: Callable[[Event], Awaitable[None]],
-    auth_revision: int,
+    auth_revision: int, enabled_after: dict[str, int] | None,
 ) -> None:
     attempt = 0
     while True:
@@ -255,7 +263,7 @@ async def _run_watch(
             # Allow control frames even when a deliberately small event buffer is configured.
             ws = await client._transport.websocket(max(4096, client._queue_bytes + 1))
             async with ws:
-                if await _connected(client, identity, ws, handler, auth_revision):
+                if await _connected(client, identity, ws, handler, auth_revision, enabled_after):
                     attempt = 0
                     continue
         except _Reconnect as exc:
@@ -276,7 +284,10 @@ async def _run_watch(
         attempt += 1
 
 
-async def watch(client: UtuNotiClient, handler: Callable[[Event], Awaitable[None]]) -> None:
+async def watch(
+    client: UtuNotiClient, handler: Callable[[Event], Awaitable[None]],
+    event_types: tuple[EventType, ...] | None, consumer_id: str | None,
+) -> None:
     client._check_open()
     if not callable(handler):
         raise UtuNotiError("INVALID_ARGUMENT")
@@ -287,13 +298,24 @@ async def watch(client: UtuNotiClient, handler: Callable[[Event], Awaitable[None
     try:
         identity = await client._me()
         revision = client._auth_revision
-        with _stream_lock(client._store.directory, identity):
+        if consumer_id is not None:
+            scope = json.dumps([identity.notification_stream_id, consumer_id], separators=(",", ":"))
+            identity = replace(identity, notification_stream_id=scope)
+        store = client._store
+        with _stream_lock(store.directory, identity):
             try:
-                await _run_watch(client, identity, handler, revision)
+                enabled_after = None
+                if event_types is not None:
+                    assert consumer_id is not None
+                    resume_cursor, enabled_after = await client._configure_events(consumer_id, event_types)
+                    state = await store.call(store.stream_state, identity)
+                    if state.cursor is None and not state.rebuilding:
+                        await store.call(store.set_stream, identity, StreamState(resume_cursor, False, None))
+                await _run_watch(client, identity, handler, revision, enabled_after)
             finally:
                 # A cancelled executor future may have already started a SQLite transaction.
                 # Wait for it before another watcher can acquire the stream lock.
-                await client._store.call(lambda: None)
+                await store.call(lambda: None)
     except asyncio.CancelledError:
         client._guard_auth(revision)
         raise

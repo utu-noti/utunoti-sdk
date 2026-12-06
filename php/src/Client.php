@@ -18,6 +18,8 @@ use WebSocket\Middleware\PingResponder;
 final class Client
 {
     private const MAX_BODY = 1048576;
+    public const VIDEO_PUBLISHED = 'video.published';
+    public const VIDEO_UPDATED = 'video.updated';
     private Store $store;
     private ?array $identity = null;
     private string $account;
@@ -207,18 +209,161 @@ final class Client
         throw new ApiError('PROTOCOL_ERROR');
     }
 
-    /** Run a blocking notification worker. Complete callbacks promptly to let it service heartbeat frames. */
-    public function watch(callable $handler, ?callable $stop = null): void
+    /** Save the event types for a consumer, including consumers that only pull events. */
+    public function configureEventTypes(array $eventTypes, string $consumerId = 'default'): void
     {
+        $settings = $this->eventConsumer($consumerId, $eventTypes);
+        $this->me();
+        $this->selectEvents($settings);
+    }
+
+    /**
+     * Read up to 100 events without confirming them. A new query defaults to
+     * published videos. An omitted selection continues the types in a page cursor.
+     * An existing consumer's selection remains unchanged.
+     *
+     * @return array{events: list<array>, next_cursor: ?string, has_more: bool, gap: ?array}
+     */
+    public function pullEvents(
+        ?array $eventTypes = null,
+        ?string $cursor = null,
+        ?int $limit = null,
+        string $consumerId = 'default',
+    ): array {
+        $body = $this->eventConsumer($consumerId, $eventTypes);
+        if ($cursor !== null) {
+            $this->validateEventCursor($cursor);
+            $body['cursor'] = $cursor;
+        }
+        if ($limit !== null) {
+            if ($limit < 1 || $limit > 100) {
+                throw new ApiError('INVALID_ARGUMENT');
+            }
+            $body['limit'] = $limit;
+        }
+        $this->me();
+        $page = $this->call('POST', '/v1/events/pull', $body);
+        $events = $page['events'] ?? null;
+        $next = $page['next_cursor'] ?? null;
+        $gap = $page['gap'] ?? null;
+        if (!is_array($events) || !array_is_list($events) || count($events) > ($limit ?? 100)
+            || !is_bool($page['has_more'] ?? null)
+            || !array_key_exists('next_cursor', $page)
+            || ($next !== null && (!is_string($next) || $next === ''))
+            || (($page['has_more'] || $events !== []) && $next === null)
+            || !array_key_exists('gap', $page)
+            || ($gap !== null && (!is_array($gap) || ($gap['reason'] ?? null) !== 'history_unavailable'
+                || self::utc($gap['available_since'] ?? null) === null))
+        ) {
+            throw new ApiError('PROTOCOL_ERROR', 200);
+        }
+        foreach ($events as $event) {
+            if (!is_array($event) || !in_array($event['type'] ?? null, [self::VIDEO_PUBLISHED, self::VIDEO_UPDATED], true)) {
+                throw new ApiError('PROTOCOL_ERROR', 200);
+            }
+            self::required($event, 'event_id');
+            self::validateChannel(self::required($event, 'channel_id'), 'PROTOCOL_ERROR');
+        }
+        return $page;
+    }
+
+    /** Confirm a page after completing it and all preceding pages. The same cursor can be retried. */
+    public function ackEvents(string $cursor, string $consumerId = 'default'): void
+    {
+        $body = $this->eventConsumer($consumerId, null);
+        $this->validateEventCursor($cursor);
+        $body['cursor'] = $cursor;
+        $this->me();
+        $result = $this->call('POST', '/v1/events/ack', $body);
+        if (($result['confirmed'] ?? null) !== true) {
+            throw new ApiError('PROTOCOL_ERROR', 200);
+        }
+    }
+
+    private function eventConsumer(string $consumerId, ?array $eventTypes): array
+    {
+        if (!preg_match('/^[A-Za-z0-9._-]{1,64}$/D', $consumerId)
+            || $this->eventArgumentContainsKey($consumerId)) {
+            throw new ApiError('INVALID_ARGUMENT');
+        }
+        $body = ['consumer_id' => $consumerId];
+        if ($eventTypes !== null) {
+            if (!array_is_list($eventTypes)) {
+                throw new ApiError('INVALID_ARGUMENT');
+            }
+            foreach ($eventTypes as $type) {
+                if (!in_array($type, [self::VIDEO_PUBLISHED, self::VIDEO_UPDATED], true)) {
+                    throw new ApiError('INVALID_ARGUMENT');
+                }
+            }
+            $body['event_types'] = array_values(array_unique($eventTypes));
+        }
+        return $body;
+    }
+
+    /** @return array{array<string,string>, string} */
+    private function selectEvents(array $settings): array
+    {
+        $response = $this->call('PUT', '/v1/events/consumer', $settings);
+        $enabledAfter = $response['enabled_after'] ?? null;
+        if (($response['consumer_id'] ?? null) !== $settings['consumer_id'] || !is_array($enabledAfter)
+            || array_diff(array_keys($enabledAfter), $settings['event_types'])
+            || array_diff($settings['event_types'], array_keys($enabledAfter))
+        ) {
+            throw new ApiError('PROTOCOL_ERROR', 200);
+        }
+        foreach ($enabledAfter as $sequence) {
+            self::sequence($sequence);
+        }
+        return [$enabledAfter, self::required($response, 'resume_cursor')];
+    }
+
+    private function validateEventCursor(string $cursor): void
+    {
+        if ($cursor === '' || strlen($cursor) > self::MAX_BODY || $this->eventArgumentContainsKey($cursor)) {
+            throw new ApiError('INVALID_ARGUMENT');
+        }
+    }
+
+    private function eventArgumentContainsKey(string $value): bool
+    {
+        return $this->apiKey !== '' && ($value === $this->apiKey
+            || (strlen($this->apiKey) >= 8 && str_contains($value, $this->apiKey)));
+    }
+
+    private static function sequence(mixed $value): string
+    {
+        if (!is_string($value) || !preg_match('/^(?:0|[1-9][0-9]{0,18})$/D', $value)) {
+            throw new ApiError('PROTOCOL_ERROR');
+        }
+        return $value;
+    }
+
+    /** Run a blocking notification worker. Complete callbacks promptly to let it service heartbeat frames. */
+    public function watch(
+        callable $handler,
+        ?callable $stop = null,
+        ?array $eventTypes = null,
+        ?string $consumerId = null,
+    ): void {
+        $legacy = $eventTypes === null && $consumerId === null;
+        $consumerId ??= 'default';
+        $settings = $legacy ? null : $this->eventConsumer($consumerId, $eventTypes);
         $identity = $this->me();
-        $scope = hash('sha256', $this->account . "\0" . $identity['notification_stream_id']);
-        $lock = $this->store->lock($scope, 'watch');
+        $streamScope = hash('sha256', $this->account . "\0" . $identity['notification_stream_id']);
+        $scope = $legacy ? $streamScope : hash('sha256', $streamScope . "\0" . $consumerId);
+        $lock = $this->store->lock($streamScope, 'watch');
         if (!flock($lock, LOCK_EX | LOCK_NB)) {
             fclose($lock);
             throw new ApiError('STREAM_ALREADY_ACTIVE');
         }
         $attempt = 0;
         try {
+            $enabledAfter = null;
+            $registrationCursor = null;
+            if ($eventTypes !== null && (!$stop || !$stop())) {
+                [$enabledAfter, $registrationCursor] = $this->selectEvents($settings);
+            }
             while (!$stop || !$stop()) {
                 $config = new Configuration();
                 $config->setTimeout(5);
@@ -232,7 +377,8 @@ final class Client
                     $this->pace(self::monotonic() + $this->timeout);
                     $socket->connect();
                     $stream = $this->store->stream($scope);
-                    self::frame($socket, ['type' => 'resume', 'cursor' => $stream['cursor']]);
+                    $resumeCursor = $stream['cursor'] ?? ($stream['rebuilding'] ? null : $registrationCursor);
+                    self::frame($socket, ['type' => 'resume', 'cursor' => $resumeCursor]);
                     $ready = self::receive($socket, $stop);
                     if ($ready === null) {
                         return;
@@ -261,7 +407,7 @@ final class Client
                         if ($frame === null) {
                             return;
                         }
-                        $this->event($socket, $scope, $frame, $handler);
+                        $this->event($socket, $scope, $frame, $handler, $enabledAfter);
                         $attempt = 0;
                     }
                 } catch (HandshakeException $failure) {
@@ -311,8 +457,13 @@ final class Client
         return null;
     }
 
-    private function event(Socket $socket, string $scope, array $frame, callable $handler): void
-    {
+    private function event(
+        Socket $socket,
+        string $scope,
+        array $frame,
+        callable $handler,
+        ?array $enabledAfter,
+    ): void {
         $event = $frame['event'] ?? null;
         if (($frame['type'] ?? null) !== 'event' || !is_array($event)) {
             throw new ApiError('PROTOCOL_ERROR');
@@ -322,11 +473,18 @@ final class Client
         $channel = self::required($event, 'channel_id');
         self::validateChannel($channel, 'PROTOCOL_ERROR');
         $kind = $event['type'] ?? null;
-        if (!in_array($kind, ['video.published', 'video.updated', 'channel.list_changed'], true)) {
+        if (!in_array($kind, [self::VIDEO_PUBLISHED, self::VIDEO_UPDATED, 'channel.list_changed'], true)) {
             throw new ApiError('PROTOCOL_ERROR');
         }
         $hint = $kind === 'channel.list_changed';
-        if (!$hint && !$this->store->seen($scope, $id)) {
+        $selected = !$hint;
+        if ($selected && $enabledAfter !== null) {
+            $sequence = self::sequence($frame['sequence'] ?? null);
+            $boundary = $enabledAfter[$kind] ?? null;
+            $selected = $boundary !== null && (strlen($sequence) > strlen($boundary)
+                || (strlen($sequence) === strlen($boundary) && strcmp($sequence, $boundary) > 0));
+        }
+        if ($selected && !$this->store->seen($scope, $id)) {
             try {
                 $handler($event);
             } catch (\Throwable $failure) {

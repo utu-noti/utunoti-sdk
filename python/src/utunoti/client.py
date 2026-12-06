@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
@@ -19,7 +19,9 @@ from platformdirs import user_cache_path
 
 from . import models
 from .errors import UtuNotiError
-from .models import Channel, Event, Identity, RefreshPending, Subscription, VideoList, as_utc, timestamp
+from .models import (
+    Channel, Event, EventPage, EventType, Identity, RefreshPending, Subscription, VideoList, as_utc, timestamp,
+)
 from .storage import CacheEntry, CacheKey, Snapshot, Store
 from .transport import RequestPacer, Response, Transport, cache_policy, endpoint, retry_after
 
@@ -524,6 +526,89 @@ class UtuNotiClient:
                 return self._decode_cached(previous, key[2])
         return None
 
-    async def watch(self, handler: Callable[[Event], Awaitable[None]]) -> None:
+    def _consumer_name(self, consumer_id: str | None) -> str:
+        if consumer_id is None:
+            return "default"
+        if (not isinstance(consumer_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", consumer_id)
+            or self._transport.contains_key(consumer_id)):
+            raise UtuNotiError("INVALID_ARGUMENT")
+        return consumer_id
+
+    @staticmethod
+    def _event_types(event_types: Sequence[EventType] | None) -> tuple[EventType, ...] | None:
+        if event_types is None:
+            return None
+        if not isinstance(event_types, Sequence) or isinstance(event_types, (str, bytes, bytearray)):
+            raise UtuNotiError("INVALID_ARGUMENT")
+        selection = tuple(event_types)
+        if any(kind not in ("video.published", "video.updated") for kind in selection):
+            raise UtuNotiError("INVALID_ARGUMENT")
+        return tuple(dict.fromkeys(selection))
+
+    def _event_cursor(self, cursor: str) -> str:
+        if not isinstance(cursor, str) or not cursor or self._transport.contains_key(cursor):
+            raise UtuNotiError("INVALID_ARGUMENT")
+        return cursor
+
+    async def _configure_events(
+        self, consumer_id: str, event_types: tuple[EventType, ...],
+    ) -> tuple[str, dict[str, int]]:
+        def decode(body: dict) -> tuple[str, dict[str, int]]:
+            boundaries = models.object_value(body.get("enabled_after"))
+            if body.get("consumer_id") != consumer_id or boundaries.keys() != set(event_types):
+                raise ValueError("consumer configuration")
+            return models.field(body, "resume_cursor"), {
+                kind: models.event_sequence(position) for kind, position in boundaries.items()
+            }
+
+        return await self._call("PUT", "/v1/events/consumer", {200}, decode,
+                                {"consumer_id": consumer_id, "event_types": event_types})
+
+    async def configure_event_types(
+        self, event_types: Sequence[EventType], *, consumer_id: str | None = None,
+    ) -> None:
+        """Set the active types for a durable consumer before watching or recovering."""
+        async with self._operation():
+            selection = self._event_types(event_types)
+            if selection is None:
+                raise UtuNotiError("INVALID_ARGUMENT")
+            await self._configure_events(self._consumer_name(consumer_id), selection)
+
+    async def pull_events(
+        self, *, event_types: Sequence[EventType] | None = None, consumer_id: str | None = None,
+        cursor: str | None = None, limit: int | None = None,
+    ) -> EventPage:
+        """Read a page of retained events without advancing the consumer's recovery checkpoint."""
+        async with self._operation():
+            payload: dict[str, object] = {"consumer_id": self._consumer_name(consumer_id)}
+            selection = self._event_types(event_types)
+            if selection is not None:
+                payload["event_types"] = selection
+            if cursor is not None:
+                payload["cursor"] = self._event_cursor(cursor)
+            if limit is not None:
+                if type(limit) is not int or not 1 <= limit <= 100:
+                    raise UtuNotiError("INVALID_ARGUMENT")
+                payload["limit"] = limit
+            return await self._call("POST", "/v1/events/pull", {200}, models.event_page, payload)
+
+    async def ack_events(self, cursor: str, *, consumer_id: str | None = None) -> None:
+        """Confirm a complete page after successfully processing its events."""
+        def confirmed(body: dict) -> None:
+            if body.get("confirmed") is not True:
+                raise ValueError("confirmation")
+
+        async with self._operation():
+            await self._call("POST", "/v1/events/ack", {200}, confirmed, {
+                "consumer_id": self._consumer_name(consumer_id), "cursor": self._event_cursor(cursor),
+            })
+
+    async def watch(
+        self, handler: Callable[[Event], Awaitable[None]], *,
+        event_types: Sequence[EventType] | None = None, consumer_id: str | None = None,
+    ) -> None:
+        """Receive video events, optionally selecting types for a durable consumer."""
         from .watch import watch
-        await watch(self, handler)
+        selection = self._event_types(event_types)
+        name = self._consumer_name(consumer_id) if consumer_id is not None or selection is not None else None
+        await watch(self, handler, selection, name)

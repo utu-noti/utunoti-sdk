@@ -61,15 +61,32 @@ class RefreshPending:
     code: Literal["LIST_REFRESH_PENDING"] = "LIST_REFRESH_PENDING"
 
 
+EventType = Literal["video.published", "video.updated"]
+
+
 @dataclass(frozen=True)
 class Event:
     event_id: str
-    type: Literal["video.published", "video.updated", "channel.list_changed"]
+    type: EventType | Literal["channel.list_changed"]
     channel_id: str
     observed_at: datetime
     video_id: str | None = None
     published_at: datetime | None = None
     list_version: str | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryGap:
+    reason: Literal["history_unavailable"]
+    available_since: datetime
+
+
+@dataclass(frozen=True)
+class EventPage:
+    events: tuple[Event, ...]
+    next_cursor: str | None
+    has_more: bool
+    gap: RecoveryGap | None
 
 
 def field(body: dict, key: str, *, empty: bool = False) -> str:
@@ -177,3 +194,33 @@ def event(body: dict) -> Event:
     if kind == "channel.list_changed":
         return Event(event_id, kind, channel_id, observed_at, list_version=field(body, "list_version"))
     raise ValueError("event type")
+
+
+def event_sequence(value: object) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", value):
+        raise ValueError("event sequence")
+    return int(value)
+
+
+def event_page(body: dict) -> EventPage:
+    raw_events = body.get("events")
+    has_more = body.get("has_more")
+    cursor = body.get("next_cursor")
+    if ("next_cursor" not in body or not isinstance(raw_events, list) or len(raw_events) > 100
+        or type(has_more) is not bool
+        or (cursor is not None and (not isinstance(cursor, str) or not cursor))
+        or ((raw_events or has_more) and cursor is None)):
+        raise ValueError("event page")
+    events = tuple(event(object_value(item)) for item in raw_events)
+    if any(item.type == "channel.list_changed" for item in events):
+        raise ValueError("event type")
+    if "gap" not in body:
+        raise ValueError("gap")
+    raw_gap = body["gap"]
+    gap = None
+    if raw_gap is not None:
+        details = object_value(raw_gap)
+        if details.get("reason") != "history_unavailable":
+            raise ValueError("gap reason")
+        gap = RecoveryGap("history_unavailable", utc_time(details.get("available_since")))
+    return EventPage(events, cursor, has_more, gap)

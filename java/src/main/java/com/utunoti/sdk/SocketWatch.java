@@ -1,7 +1,10 @@
 package com.utunoti.sdk;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.utunoti.sdk.Models.Event;
+import com.utunoti.sdk.Models.Identity;
+import com.utunoti.sdk.UtuNotiClient.EventSelection;
 import java.io.IOException;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -32,18 +35,25 @@ final class SocketWatch {
     private final UtuNotiClient client;
     private final UtuNotiClient.Authorization auth;
     private final UtuNotiClient.Handler handler;
+    private final ObjectNode settings;
+    private final Identity checkpoint;
     private final HttpClient http;
 
-    SocketWatch(UtuNotiClient client, UtuNotiClient.Authorization auth, UtuNotiClient.Handler handler) {
+    SocketWatch(UtuNotiClient client, UtuNotiClient.Authorization auth, UtuNotiClient.Handler handler,
+                ObjectNode settings) {
         this.client = client;
         this.auth = auth;
         this.handler = handler;
+        this.settings = settings;
+        this.checkpoint = settings == null ? auth.id : new Identity(auth.id.environmentId(), auth.id.accountId(),
+                auth.id.notificationStreamId() + "\0" + settings.path("consumer_id").textValue());
         http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER)
                 .connectTimeout(client.connectTimeout).proxy(ProxySelector.of(null)).build();
     }
 
     void run() throws UtuNotiException, InterruptedException {
         try (var ignored = client.store.streamLock(auth.id)) {
+            EventSelection selection = settings == null ? null : client.selectEvents(settings);
             for (int attempt = 0; ; attempt++) {
                 client.check(auth);
                 long start = System.nanoTime();
@@ -54,7 +64,7 @@ final class SocketWatch {
                     socket = connect(listener);
                     client.sockets.add(socket);
                     client.check(auth);
-                    if (consume(socket, listener)) {
+                    if (consume(socket, listener, selection)) {
                         attempt = -1;
                         continue;
                     }
@@ -115,20 +125,23 @@ final class SocketWatch {
         }
     }
 
-    private boolean consume(WebSocket socket, Listener listener) throws UtuNotiException, InterruptedException {
-        Store.Stream saved = client.store.stream(Budget.start(client.timeout), auth.id);
-        send(socket, "resume", saved.resume());
+    private boolean consume(WebSocket socket, Listener listener, EventSelection selection)
+            throws UtuNotiException, InterruptedException {
+        Store.Stream saved = client.store.stream(Budget.start(client.timeout), checkpoint);
+        String resume = saved.resume();
+        if (resume == null && !saved.rebuilding() && selection != null) resume = selection.resumeCursor();
+        send(socket, "resume", resume);
         JsonNode initial = next(listener, Duration.ofSeconds(10));
         String type = Wire.text(initial, "type", false, 0);
         if (type.equals("resume_unavailable")) {
-            client.store.stream(Budget.start(client.timeout), auth.id, null, true, null);
-            return saved.resume() != null;
+            client.store.stream(Budget.start(client.timeout), checkpoint, null, true, null);
+            return resume != null;
         }
         if (!type.equals("ready")) throw Wire.protocol(0);
         String anchor = Wire.text(initial, "cursor", false, 0);
-        if (saved.resume() != null && !saved.resume().equals(anchor)) throw Wire.protocol(0);
+        if (resume != null && !resume.equals(anchor)) throw Wire.protocol(0);
         if (saved.rebuilding()) {
-            client.store.stream(Budget.start(client.timeout), auth.id, null, true, anchor);
+            client.store.stream(Budget.start(client.timeout), checkpoint, null, true, anchor);
             pause(ThreadLocalRandom.current().nextLong(5_000_000_001L));
             for (var subscription : client.listSubscriptions()) {
                 listener.check();
@@ -136,15 +149,15 @@ final class SocketWatch {
             }
             listener.check();
         }
-        client.store.stream(Budget.start(client.timeout), auth.id, anchor, false, null);
+        client.store.stream(Budget.start(client.timeout), checkpoint, anchor, false, null);
         while (true) {
             JsonNode frame = next(listener, null);
             if (!Wire.text(frame, "type", false, 0).equals("event")) throw Wire.protocol(0);
             String cursor = Wire.text(frame, "cursor", false, 0);
             Event event = Wire.event(frame.path("event"));
-            boolean duplicate = client.store.seen(Budget.start(client.timeout), auth.id, event.eventId());
+            boolean duplicate = client.store.seen(Budget.start(client.timeout), checkpoint, event.eventId());
             client.check(auth);
-            if (!duplicate && !event.type().equals("channel.list_changed")) {
+            if (!duplicate && selected(event, frame, selection)) {
                 try {
                     handler.handle(event);
                 } catch (InterruptedException cancelled) {
@@ -155,10 +168,18 @@ final class SocketWatch {
             }
             client.check(auth);
             listener.checkCredential();
-            client.store.complete(Budget.start(client.timeout), auth.id, event, cursor, duplicate);
+            client.store.complete(Budget.start(client.timeout), checkpoint, event, cursor, duplicate);
             client.check(auth);
             send(socket, "ack", cursor);
         }
+    }
+
+    private static boolean selected(Event event, JsonNode frame, EventSelection selection) throws UtuNotiException {
+        if (event.type().equals("channel.list_changed")) return false;
+        if (selection == null) return true;
+        long sequence = Wire.sequence(frame, "sequence", 0);
+        Long boundary = selection.enabledAfter().get(event.type());
+        return boundary != null && sequence > boundary;
     }
 
     private JsonNode next(Listener listener, Duration timeout) throws UtuNotiException, InterruptedException {

@@ -1,21 +1,12 @@
 # utu-noti Python SDK and CLI
 
-Requires Python 3.12 or later. Sign in to utu-noti with Google, then create a utu-noti API key from your account page. The website uses Google OIDC. The SDK authenticates with the API key tied to your service account.
+Requires Python 3.12 or later. Sign in to the utu-noti website with Google and create a utu-noti API key on the member dashboard. The site uses Google OpenID Connect (OIDC). The SDK uses the utu-noti API key linked to your service account.
 
-The [Python quickstart](https://utu-noti.com/docs/python-quickstart?lang=en) covers installation, API key setup, channel subscriptions, and your first notification.
+## Installation and first query
 
-## Install and make your first request
+Download the wheel from the [utu-noti Cloud SDK v0.2.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.2.0), then run `python -m pip install ./utunoti-0.2.0-py3-none-any.whl`. To use the current source with a compatible local Core, run `python -m pip install .` from this directory. Use `python -m build` to build a wheel and source distribution.
 
-Download the [Python wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-0.1.1-py3-none-any.whl) from GitHub Releases and install it in a Python 3.12 or newer virtual environment.
-
-```sh
-python -m pip install ./utunoti-0.1.1-py3-none-any.whl
-utunoti --help
-```
-
-To install from source, run `python -m pip install ./python` from the repository root. Run `python -m build` in `python/` to build a wheel and source distribution.
-
-Set `UTUNOTI_API_KEY` and `UTUNOTI_BASE_URL`. The public beta API base URL is `https://utu-noti.com`. For local development, a loopback HTTP URL such as `http://127.0.0.1:8787` is allowed. Set `UTUNOTI_REGISTRATION_URL` to use a separate sign-in page. Otherwise, the SDK uses the registration URL returned by the service or `/login` on the configured API origin.
+Set `UTUNOTI_API_KEY` and `UTUNOTI_BASE_URL`. Use an HTTPS origin such as `https://api.example.invalid`. For local testing, you can use a loopback HTTP origin such as `http://127.0.0.1:8787`. Set `UTUNOTI_REGISTRATION_URL` to specify a separate sign-in URL. By default, the SDK uses the URL returned by the service or `/login` on the configured API origin.
 
 ```sh
 utunoti me
@@ -28,23 +19,23 @@ utunoti watch
 utunoti unfollow UCaaaaaaaaaaaaaaaaaaaaaa
 ```
 
-Replace `@example` with your channel handle and use the resolved channel ID in the remaining commands. Follow a channel before listening for its notifications. The CLI writes results as JSON and emits one JSON object per notification line. Errors and sign-up guidance go to standard error. Exit code `0` means success or that you stopped the listener with Ctrl+C. Exit code `1` indicates a service or processing error, and `2` indicates invalid arguments.
+Replace the example handle with your channel's handle and use the channel ID returned by `resolve`. Follow a channel to receive its notifications. The CLI prints results as JSON and emits one JSON object per notification. Errors and sign-up instructions go to stderr. Exit code `0` means success or that you stopped watching with Ctrl+C, `1` means a service or processing error, and `2` means an argument error.
 
 ## Configuration
 
 | Setting | CLI precedence |
 | --- | --- |
-| API key | `UTUNOTI_API_KEY`, then `api_key` in the user's private `config.toml`. |
+| API key | `UTUNOTI_API_KEY`, then `api_key` in your private `config.toml`. |
 | API URL | `--base-url`, then `UTUNOTI_BASE_URL`, then `base_url` in `config.toml`. |
-| Registration URL | `--registration-url`, then `UTUNOTI_REGISTRATION_URL`, then `registration_url` in `config.toml`. |
-| Cache directory | `--cache-dir`, then `UTUNOTI_CACHE_DIR`, then `cache_dir` in `config.toml`, then the operating system's user cache directory. |
-| Request rate | `UTUNOTI_REQUESTS_PER_SECOND`, which defaults to 4 requests per second. Python code can override it with the `requests_per_second` constructor argument. |
+| Sign-up URL | `--registration-url`, then `UTUNOTI_REGISTRATION_URL`, then `registration_url` in `config.toml`. |
+| Cache directory | `--cache-dir`, then `UTUNOTI_CACHE_DIR`, then `cache_dir` in `config.toml`, then the OS user cache directory. |
+| Request rate | `UTUNOTI_REQUESTS_PER_SECOND`, which defaults to four requests per second. In Python, the `requests_per_second` constructor argument takes precedence. |
 
-Put global CLI options before the subcommand. On Linux and WSL, the configuration file is `$XDG_CONFIG_HOME/utunoti/config.toml` or `~/.config/utunoti/config.toml`. If it stores a key, it must be owned by the current user and have mode `0600` or stricter. On native Windows, set the key through the environment variable. For the SDK, constructor arguments for the API URL, registration URL, and API key take precedence over the corresponding environment variables. Use the `cache_dir` constructor argument to select a different cache directory.
+Place global CLI options before the subcommand. On Linux and WSL, the configuration file lives at `$XDG_CONFIG_HOME/utunoti/config.toml` or `~/.config/utunoti/config.toml`. A file containing an API key must belong to the user running the CLI and have permissions set to `0600` or stricter. On native Windows, set the API key through the environment. In the SDK, constructor arguments for the API URL, sign-up URL, and API key take precedence over their environment variables. Pass `cache_dir` to use a different cache directory.
 
-The SDK schedules REST requests and WebSocket handshakes before sending them. After identity verification, clients in the same event loop share request pacing if they use the same service environment and account. Waiting counts toward the request deadline. The SDK can serve valid cached lists locally. The service enforces overall usage and rate limits across processes, the website, and MCP.
+The SDK schedules REST requests and WebSocket handshakes before sending them. Once authenticated, clients for the same service environment and account share a dispatch schedule within an event loop. Queue time counts toward the request deadline. The SDK returns valid cached data directly. The service enforces usage and rate limits across processes, the website, and MCP.
 
-## Asynchronous SDK
+## Async SDK
 
 ```python
 import asyncio
@@ -65,14 +56,37 @@ async def main():
 asyncio.run(main())
 ```
 
-- Use each client on a single event loop. Close it with `async with` or `await client.aclose()`.
-- `me()` returns the service environment, account, and notification stream. Create a new client when rotating a key. After identity verification, you can reuse the cache for the same environment and account and resume the same notification stream. The service tracks usage across entry points by account.
-- `get_account_quota()` and `utunoti quota` use the current API key to read the shared video list quota without consuming it. The SDK returns `AccountQuota` and the CLI prints the same fields as JSON. `phase` identifies the metering phase. `window_start`, `reset_at`, and `observed_at` report the current window's start, its reset time, and when the quota was read, all in UTC. `limit`, `used`, and `remaining` report the current limit, usage, and available requests.
-- `get_videos()` returns `VideoList` or `RefreshPending` with a `retry_at` timestamp. The SQLite cache respects ETags and the hard expiration time. Concurrent queries on the same client share in-flight work. Retryable network failures, `202` responses, and temporary `503` responses are subject to the overall deadline and a maximum of three video list requests. If the account reaches its limit, `UtuNotiError` exposes `LIST_RATE_LIMIT` and `retry_at`.
-- `watch(async_handler)` delivers `video.published` and `video.updated` in order. List change notifications mark the cached list for refresh. The SDK stores the event ID and cursor and sends an ACK after the handler succeeds. Use `event_id` to deduplicate writes in external systems. Handler failures propagate to the caller. Temporary disconnections trigger a reconnect. If the cursor expires, the SDK rebuilds the tracked video lists before processing buffered notifications.
-- `UtuNotiError` provides `code` and, where applicable, HTTP `status`, `retry_at`, and `registration_url`. REST and WebSocket connections use the configured API origin and reject redirects.
+- Use each client in a single event loop. Close it with `async with` or `await client.aclose()`.
+- `me()` returns the environment, service account, and notification stream. Create a new client when rotating keys. After authentication, the same environment and account can reuse the cache, and the same notification stream can resume. The service meters usage by account across entry points.
+- `get_account_quota()` and `utunoti quota` use the configured API key to check the shared video list quota without consuming it. The SDK returns an `AccountQuota`, and the CLI prints the same fields as JSON. `phase` identifies the billing or metering phase. `window_start`, `reset_at`, and `observed_at` are the window start, reset time, and observation time in UTC. `limit`, `used`, and `remaining` are the corresponding request counts.
+- `get_videos()` returns a `VideoList` or a `RefreshPending` with `retry_at`. The local SQLite cache honors ETags and hard expiry. Overlapping queries on the same client can share work. Retries for transient network errors, `202`, and temporary `503` responses are bounded by the overall deadline and a limit of three list requests. When the account reaches its limit, the SDK raises `UtuNotiError` with `LIST_RATE_LIMIT` and `retry_at`.
+- `watch(async_handler)` delivers `video.published` and `video.updated` in order. List-change notifications mark the cache for revalidation. The SDK saves the event ID and cursor and then sends an ACK after the handler succeeds. Use `event_id` as the idempotency key for external side effects. Handler failures propagate to the caller. The SDK reconnects after temporary disconnections. If the cursor expires, it rebuilds the followed channels' video lists before delivering buffered notifications.
+- `UtuNotiError` exposes `code` and, where applicable, the HTTP `status`, `retry_at`, and `registration_url`. REST and WebSocket connections use the configured API origin and refuse redirects.
 
-Run `examples/query.py` and `examples/watch.py` directly. `examples/webhook.py` demonstrates validating timestamps and signatures over the original request body and storing duplicate detection state. It binds to loopback and reads its signing secret from `UTUNOTI_WEBHOOK_SECRET`.
+Run `examples/query.py` and `examples/watch.py` directly. The loopback receiver in `examples/webhook.py` checks timestamps, verifies signatures against the raw body, and persists event IDs for deduplication. It reads the signing secret from `UTUNOTI_WEBHOOK_SECRET`.
+
+## Event filtering and recovery
+
+These examples require Cloud SDK v0.2.0 and a compatible utu-noti service.
+
+```python
+await client.watch(handle, consumer_id="workers", event_types=["video.published"])
+```
+
+- Name each durable consumer with 1–64 letters, digits, dots, underscores, or hyphens. The default is `default`. When `event_types` is supplied, the service saves the selection. Pass `[]` to suppress both video callbacks. The SDK continues to advance the transport cursor and to invalidate cached lists.
+- Newly selected and re-enabled types take effect after the server's current event position. Reapplying the same selection preserves its original boundary. Legacy watches that omit the event options continue to call the handler for both video event types. WebSocket reconnects replay up to 24 hours. An expired WebSocket cursor triggers a recent-list refresh.
+- `pull_events(consumer_id="workers", limit=50)` reads up to seven days of eligible retained events, starting after the consumer's activation or confirmed progress. A fresh query defaults to `video.published`. Set `event_types=["video.published", "video.updated"]` to include updates, or pass just the update type to recover it independently. On first use, pull registers the query's selected types. Later queries use only types already enabled for that consumer. Call `configure_event_types([...], consumer_id="workers")` to change the selection without starting a watcher.
+- `pull_events()` returns `events`, `next_cursor`, `has_more`, and a nullable `gap`. A gap with reason `history_unavailable` and timestamp `available_since` identifies missing history. Refresh recent lists if the gap affects your application. Treat `event_id` as an idempotency key.
+- Process all events in a page before calling `ack_events(page.next_cursor, consumer_id="workers")`. Confirm the final page too if it has a cursor. Unconfirmed events can be read again after restart. A successful confirmation can be retried and only advances recovery for that consumer and queried types. See `examples/pull_events.py`.
+
+```sh
+utunoti watch --consumer workers --event-type video.published
+utunoti configure-events --consumer workers --event-type video.published
+utunoti pull-events --consumer workers --limit 50
+utunoti ack-events "$PAGE_CURSOR" --consumer workers
+```
+
+Use the returned `next_cursor` as `PAGE_CURSOR` after you finish processing its page. Run `utunoti pull-events --help` for the pagination and type options.
 
 ## Local tests and integration
 
@@ -80,4 +94,11 @@ Run `examples/query.py` and `examples/watch.py` directly. `examples/webhook.py` 
 python -m unittest discover -s tests -v
 ```
 
-The tests use synthetic accounts, channels, and events with a configurable clock and an aiohttp loopback service. The service implements the REST and WebSocket test contracts and models quota charges for `200` and `304`. Verify production metering, website sign-in, HTTPS certificates, and the replay window in an integration environment.
+The tests connect to an aiohttp loopback server with synthetic accounts, channels, and events, and a controllable clock. The server models the REST and WebSocket contracts, including usage charges for `200` and `304`. Test live usage accounting, website sign-in, production HTTPS certificates, and replay windows in an integration environment.
+
+The following commands build an isolated Rust `--demo` server and run a smoke test using a synthetic API key and a temporary database. The test covers the `/v1/me` sign-up response, channel resolution and following, usage charges for `200` and `304`, no charge for local cache hits, and WebSocket `ready` and cursor resumption.
+
+```sh
+cargo build --manifest-path ../../Cargo.toml -p utunoti-server --features local-demo
+python tests/core_smoke.py ../../target/debug/utunoti-server
+```

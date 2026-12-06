@@ -14,6 +14,21 @@ import (
 )
 
 func TestWatchReplaysFailedHandlerAndRebuildsExpiredCursor(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		watchReplaysFailedHandlerAndRebuildsExpiredCursor(t, nil)
+	})
+	t.Run("named without selection", func(t *testing.T) {
+		watchReplaysFailedHandlerAndRebuildsExpiredCursor(t, &WatchOptions{ConsumerID: "fixture"})
+	})
+}
+
+func watchReplaysFailedHandlerAndRebuildsExpiredCursor(t *testing.T, options *WatchOptions) {
+	watch := func(c *Client, ctx context.Context, handler func(context.Context, Event) error) error {
+		if options == nil {
+			return c.Watch(ctx, handler)
+		}
+		return c.WatchWithOptions(ctx, *options, handler)
+	}
 	now := time.Now().UTC()
 	var sessions, snapshots atomic.Int32
 	serverErrors := make(chan error, 8)
@@ -101,7 +116,7 @@ func TestWatchReplaysFailedHandlerAndRebuildsExpiredCursor(t *testing.T) {
 	first := testClient(t, srv.URL, "original-key", dir, 100)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := first.Watch(ctx, func(context.Context, Event) error { return errors.New("failed work") })
+	err := watch(first, ctx, func(context.Context, Event) error { return errors.New("failed work") })
 	var issue *Error
 	if !errors.As(err, &issue) || issue.Code != "HANDLER_ERROR" {
 		t.Fatalf("failed callback result: %v", err)
@@ -113,7 +128,7 @@ func TestWatchReplaysFailedHandlerAndRebuildsExpiredCursor(t *testing.T) {
 	result := make(chan error, 1)
 	var calls atomic.Int32
 	go func() {
-		result <- second.Watch(tracked, func(_ context.Context, event Event) error {
+		result <- watch(second, tracked, func(_ context.Context, event Event) error {
 			if event.EventID != "publish-1" || snapshots.Load() != 1 {
 				t.Errorf("unexpected callback before refetch: %+v, fetches %d", event, snapshots.Load())
 			}

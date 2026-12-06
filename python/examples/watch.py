@@ -1,5 +1,6 @@
 """Watch video events after following a channel with the CLI."""
 
+import argparse
 import asyncio
 
 from utunoti import Event, UtuNotiClient
@@ -11,8 +12,16 @@ async def handle(event: Event) -> None:
 
 
 async def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--published-only", action="store_true", help="Receive only new video publications",
+    )
+    args = parser.parse_args()
     async with UtuNotiClient() as client:
-        await client.watch(handle)
+        if args.published_only:
+            await client.watch(handle, event_types=["video.published"], consumer_id="example")
+        else:
+            await client.watch(handle)
 
 
 if __name__ == "__main__":

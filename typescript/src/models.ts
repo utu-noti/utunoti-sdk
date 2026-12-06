@@ -46,8 +46,10 @@ interface EventBase {
   readonly observed_at: string;
 }
 
+export type EventType = "video.published" | "video.updated";
+
 export interface VideoEvent extends EventBase {
-  readonly type: "video.published" | "video.updated";
+  readonly type: EventType;
   readonly video_id: string;
   readonly published_at: string;
 }
@@ -58,6 +60,25 @@ export interface ListChangedEvent extends EventBase {
 }
 
 export type NotificationEvent = VideoEvent | ListChangedEvent;
+
+export interface RecoveryGap {
+  readonly reason: "history_unavailable";
+  readonly available_since: string;
+}
+
+export interface EventPage {
+  readonly events: readonly VideoEvent[];
+  readonly next_cursor: string | null;
+  readonly has_more: boolean;
+  readonly gap: RecoveryGap | null;
+}
+
+export type EventBoundaries = ReadonlyMap<EventType, bigint>;
+
+export interface EventConfiguration {
+  readonly resumeCursor: string;
+  readonly enabledAfter: EventBoundaries;
+}
 export type JsonObject = Record<string, unknown>;
 export function validChannelId(value: unknown): value is string {
   return typeof value === "string" && value.length === 24 && /^UC[A-Za-z0-9_-]{22}$/.test(value);
@@ -163,4 +184,45 @@ export function event(body: JsonObject): NotificationEvent {
     default:
       throw new TypeError("type");
   }
+}
+
+export function eventSequence(value: unknown): bigint {
+  if (typeof value !== "string" || !/^(?:0|[1-9][0-9]{0,19})$/.test(value)) {
+    throw new TypeError("event sequence");
+  }
+  return BigInt(value);
+}
+
+export function eventConfiguration(
+  body: JsonObject, consumerId: string, eventTypes: readonly EventType[],
+): EventConfiguration {
+  const enabled = object(body.enabled_after);
+  if (body.consumer_id !== consumerId || Object.keys(enabled).length !== eventTypes.length) {
+    throw new TypeError("consumer configuration");
+  }
+  return {
+    resumeCursor: field(body, "resume_cursor"),
+    enabledAfter: new Map(eventTypes.map((type) => [type, eventSequence(enabled[type])])),
+  };
+}
+
+export function eventPage(body: JsonObject): EventPage {
+  const { events, next_cursor, has_more, gap } = body;
+  if (!Array.isArray(events) || events.length > 100 || typeof has_more !== "boolean" ||
+      (next_cursor !== null && (typeof next_cursor !== "string" || !next_cursor)) ||
+      ((events.length || has_more) && next_cursor === null)) {
+    throw new TypeError("event page");
+  }
+  const videoEvents = events.map((item) => {
+    const notification = event(object(item));
+    if (notification.type === "channel.list_changed") throw new TypeError("event type");
+    return notification;
+  });
+  let recoveryGap: RecoveryGap | null = null;
+  if (gap !== null) {
+    const value = object(gap);
+    if (value.reason !== "history_unavailable") throw new TypeError("gap reason");
+    recoveryGap = { reason: value.reason, available_since: utcField(value, "available_since") };
+  }
+  return { events: videoEvents, next_cursor, has_more, gap: recoveryGap };
 }

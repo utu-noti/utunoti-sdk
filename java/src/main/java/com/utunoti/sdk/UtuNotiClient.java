@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,6 +51,9 @@ public final class UtuNotiClient implements AutoCloseable {
     }
 
     record VideoKey(Authorization auth, String channel) {}
+    record EventSelection(String resumeCursor, Map<String, Long> enabledAfter) {}
+
+    private static final String DEFAULT_CONSUMER = "default";
 
     final URI base;
     final String key;
@@ -398,11 +402,129 @@ public final class UtuNotiClient implements AutoCloseable {
         return ThreadLocalRandom.current().nextLong(Math.min(30_000_000_000L, 500_000_000L << Math.min(attempt, 6)) + 1);
     }
 
+    /** Save the event types for the default consumer. */
+    public void configureEventTypes(Set<EventType> eventTypes) throws UtuNotiException, InterruptedException {
+        configureEventTypes(eventTypes, DEFAULT_CONSUMER);
+    }
+
+    /** Save the event types for a consumer, including consumers that only pull events. */
+    public void configureEventTypes(Set<EventType> eventTypes, String consumerId)
+            throws UtuNotiException, InterruptedException {
+        if (eventTypes == null) throw new UtuNotiException("INVALID_ARGUMENT");
+        selectEvents(eventConsumer(consumerId, eventTypes));
+    }
+
+    /** Read an unconfirmed page of published videos for the default consumer. */
+    public EventPage pullEvents() throws UtuNotiException, InterruptedException {
+        return pullEvents(null, null, null, DEFAULT_CONSUMER);
+    }
+
+    /**
+     * Read an unconfirmed page of up to 100 events. A null set defaults a new query
+     * to published videos or continues the event types encoded in the supplied cursor.
+     * An existing consumer's selection remains unchanged.
+     */
+    public EventPage pullEvents(Set<EventType> eventTypes, String cursor, Integer limit, String consumerId)
+            throws UtuNotiException, InterruptedException {
+        var payload = eventConsumer(consumerId, eventTypes);
+        if (cursor != null) {
+            validateEventCursor(cursor);
+            payload.put("cursor", cursor);
+        }
+        if (limit != null) {
+            if (limit < 1 || limit > 100) throw new UtuNotiException("INVALID_ARGUMENT");
+            payload.put("limit", limit);
+        }
+        var data = body(call(Budget.start(timeout), "POST", "/v1/events/pull", payload, 200));
+        var events = data.path("events");
+        var more = data.path("has_more");
+        var next = data.path("next_cursor");
+        var gap = data.path("gap");
+        if (!events.isArray() || events.size() > (limit == null ? 100 : limit)
+                || !more.isBoolean() || !gap.isNull() && !gap.isObject()) throw Wire.protocol(200);
+        String nextCursor = next.isNull() ? null : Wire.text(data, "next_cursor", false, 200);
+        if (nextCursor == null && (more.booleanValue() || !events.isEmpty())) throw Wire.protocol(200);
+        HistoryGap historyGap = null;
+        if (gap.isObject()) {
+            String reason = Wire.text(gap, "reason", false, 200);
+            if (!reason.equals("history_unavailable")) throw Wire.protocol(200);
+            historyGap = new HistoryGap(reason, Wire.time(gap, "available_since", 200));
+        }
+        var items = new ArrayList<Event>();
+        for (JsonNode item : events) {
+            Event event = Wire.event(item, 200);
+            if (event.type().equals("channel.list_changed")) throw Wire.protocol(200);
+            items.add(event);
+        }
+        return new EventPage(items, nextCursor, more.booleanValue(), historyGap);
+    }
+
+    /** Confirm a page for the default consumer. */
+    public void ackEvents(String cursor) throws UtuNotiException, InterruptedException {
+        ackEvents(cursor, DEFAULT_CONSUMER);
+    }
+
+    /** Confirm a page after completing it and all preceding pages. The same cursor can be retried. */
+    public void ackEvents(String cursor, String consumerId) throws UtuNotiException, InterruptedException {
+        validateEventCursor(cursor);
+        var payload = eventConsumer(consumerId, null).put("cursor", cursor);
+        var data = body(call(Budget.start(timeout), "POST", "/v1/events/ack", payload, 200));
+        if (!data.path("confirmed").isBoolean() || !data.path("confirmed").booleanValue()) throw Wire.protocol(200);
+    }
+
+    private ObjectNode eventConsumer(String consumerId, Set<EventType> eventTypes) throws UtuNotiException {
+        if (consumerId == null || !consumerId.matches("[A-Za-z0-9._-]{1,64}") || Wire.hasKey(consumerId, key)) {
+            throw new UtuNotiException("INVALID_ARGUMENT");
+        }
+        var payload = Wire.JSON.createObjectNode().put("consumer_id", consumerId);
+        if (eventTypes != null) {
+            var types = payload.putArray("event_types");
+            for (EventType type : eventTypes) {
+                if (type == null) throw new UtuNotiException("INVALID_ARGUMENT");
+                types.add(type.wireName());
+            }
+        }
+        return payload;
+    }
+
+    private void validateEventCursor(String cursor) throws UtuNotiException {
+        if (cursor == null || cursor.isEmpty() || cursor.length() > 1024 * 1024 || Wire.hasKey(cursor, key)) {
+            throw new UtuNotiException("INVALID_ARGUMENT");
+        }
+    }
+
+    EventSelection selectEvents(ObjectNode payload) throws UtuNotiException, InterruptedException {
+        var data = body(call(Budget.start(timeout), "PUT", "/v1/events/consumer", payload, 200));
+        var boundaries = data.path("enabled_after");
+        var requested = payload.path("event_types");
+        if (!Wire.text(data, "consumer_id", false, 200).equals(payload.path("consumer_id").textValue())
+                || !boundaries.isObject() || boundaries.size() != requested.size()) throw Wire.protocol(200);
+        Map<String, Long> enabledAfter = new HashMap<>();
+        for (JsonNode type : requested) enabledAfter.put(type.textValue(), Wire.sequence(boundaries, type.textValue(), 200));
+        return new EventSelection(Wire.text(data, "resume_cursor", false, 200), Map.copyOf(enabledAfter));
+    }
+
     /** Consumes hosted notifications. Interrupt the calling thread to stop. */
     public void watch(Handler handler) throws UtuNotiException, InterruptedException {
+        runWatch(handler, null);
+    }
+
+    /** Consume only the given event types using the default consumer. */
+    public void watch(Handler handler, Set<EventType> eventTypes) throws UtuNotiException, InterruptedException {
+        watch(handler, eventTypes, DEFAULT_CONSUMER);
+    }
+
+    /** Use a durable event selection and a separate local stream checkpoint for this consumer. */
+    public void watch(Handler handler, Set<EventType> eventTypes, String consumerId)
+            throws UtuNotiException, InterruptedException {
+        if (eventTypes == null) throw new UtuNotiException("INVALID_ARGUMENT");
+        runWatch(handler, eventConsumer(consumerId, eventTypes));
+    }
+
+    private void runWatch(Handler handler, ObjectNode payload) throws UtuNotiException, InterruptedException {
         if (handler == null) throw new UtuNotiException("INVALID_ARGUMENT");
         Authorization verified = verified(Budget.start(timeout));
-        new SocketWatch(this, verified, handler).run();
+        new SocketWatch(this, verified, handler, payload).run();
     }
 
     @Override public void close() {

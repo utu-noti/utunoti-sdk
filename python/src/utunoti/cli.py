@@ -61,6 +61,14 @@ class _Parser(argparse.ArgumentParser):
         self.exit(2, "Invalid arguments. Use --help to see available commands.\n")
 
 
+def _event_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--consumer", help="Durable notification consumer (default: default)")
+    parser.add_argument(
+        "--event-type", action="append", choices=("video.published", "video.updated"),
+        help="Select a video event type. Repeat to select both types.",
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="utunoti", description="Query utu-noti video lists and receive notifications")
     parser.add_argument("--base-url", help="utu-noti API base URL")
@@ -74,7 +82,33 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("subscriptions", help="List followed channels")
     commands.add_parser("unfollow", help="Unfollow a channel").add_argument("channel_id")
     commands.add_parser("videos", help="List recent videos").add_argument("channel_id")
-    commands.add_parser("watch", help="Watch for video events")
+    _event_options(commands.add_parser(
+        "watch", help="Watch for video events",
+        description="Watch for video events. Both types are delivered when --event-type is omitted.",
+    ))
+    pull = commands.add_parser(
+        "pull-events", help="Read a page of retained notifications",
+        description="Read without confirming. A new query defaults to video.published.",
+    )
+    _event_options(pull)
+    pull.add_argument("--cursor", help="Opaque next_cursor from the previous page")
+    pull.add_argument("--limit", type=int, choices=range(1, 101), metavar="1-100", help="Maximum events per page")
+    configure = commands.add_parser("configure-events", help="Set a consumer's active event types")
+    configure.add_argument("--consumer", help="Durable notification consumer (default: default)")
+    selection = configure.add_mutually_exclusive_group(required=True)
+    selection.add_argument(
+        "--event-type", action="append", choices=("video.published", "video.updated"),
+        help="Select a video event type. Repeat to select both types.",
+    )
+    selection.add_argument(
+        "--disable-all", dest="event_type", action="store_const", const=[], help="Disable both video event types",
+    )
+    ack = commands.add_parser(
+        "ack-events", help="Confirm a processed notification page",
+        description="Confirm next_cursor after processing the whole page. This operation can be retried.",
+    )
+    ack.add_argument("cursor", help="Opaque next_cursor from the processed page")
+    ack.add_argument("--consumer", help="Consumer used to read the page (default: default)")
     return parser
 
 
@@ -114,8 +148,18 @@ async def _run(args: argparse.Namespace) -> int:
                 if isinstance(result, RefreshPending):
                     raise UtuNotiError(result.code, status=202, retry_at=result.retry_at)
             case "watch":
-                await client.watch(emit)
+                await client.watch(emit, event_types=args.event_type, consumer_id=args.consumer)
                 return 0
+            case "pull-events":
+                result = await client.pull_events(
+                    event_types=args.event_type, consumer_id=args.consumer, cursor=args.cursor, limit=args.limit,
+                )
+            case "configure-events":
+                await client.configure_event_types(args.event_type, consumer_id=args.consumer)
+                return 0
+            case "ack-events":
+                await client.ack_events(args.cursor, consumer_id=args.consumer)
+                result = {"confirmed": True}
         _print_json(result)
         return 0
 

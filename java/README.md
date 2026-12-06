@@ -1,30 +1,17 @@
 # utu-noti Java SDK
 
-Requires Java 17 or later and Maven. [Download the Java SDK 0.1.1](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.1.1/utunoti-java-0.1.1.zip) from GitHub Releases.
-
-## Install
-
-Extract the archive and open the `utunoti-java-0.1.1` directory. Install the included JAR and POM into your local Maven repository. Maven uses the POM to resolve dependencies.
+Requires Java 17 or later. Use Maven to test, package, and install the SDK in your local Maven repository.
 
 ```sh
-mvn install:install-file -Dfile=utunoti-sdk-0.1.1.jar -DpomFile=utunoti-sdk-0.1.1.pom
+mvn verify
+mvn install
 ```
 
-Add this dependency to your application's `pom.xml`.
+Maven installs the local build using the version in `pom.xml`. The published v0.2.0 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.2.0`.
 
-```xml
-<dependency>
-  <groupId>com.utunoti</groupId>
-  <artifactId>utunoti-sdk</artifactId>
-  <version>0.1.1</version>
-</dependency>
-```
+## Usage
 
-To test and install the SDK from source, run `mvn install` in `java/`.
-
-## Get started
-
-Create an API key in utu-noti. The SDK reads `UTUNOTI_API_KEY`, `UTUNOTI_BASE_URL`, `UTUNOTI_CACHE_DIR`, `UTUNOTI_REGISTRATION_URL`, and `UTUNOTI_REQUESTS_PER_SECOND`. Override them with `UtuNotiClient.Options`. The API URL uses HTTPS. For local development, HTTP is allowed on loopback only.
+Create a utu-noti API key. The SDK reads `UTUNOTI_API_KEY`, `UTUNOTI_BASE_URL`, `UTUNOTI_CACHE_DIR`, `UTUNOTI_REGISTRATION_URL`, and `UTUNOTI_REQUESTS_PER_SECOND`. Use `UtuNotiClient.Options` to override these settings. Use an HTTPS API URL. HTTP is allowed for local loopback testing.
 
 ```java
 import com.utunoti.sdk.UtuNotiClient;
@@ -43,15 +30,53 @@ try (var client = new UtuNotiClient()) {
 }
 ```
 
-- Use `me()`, `getAccountQuota()`, `resolveChannel()`, `listSubscriptions()`, `follow()`, `unfollow()`, `getVideos()`, and `watch()`. Threads can share a client. Interrupting a thread cancels its current wait.
-- The default rate is 4 requests per second, with at least 250 milliseconds between requests. This includes initial identity verification, REST requests, retries, and WebSocket handshakes. Verified clients in the same JVM share pacing for the same environment and account. Waiting counts toward the default 30-second operation deadline. Video queries honor `Retry-After` and `retry_at` and send at most three requests. REST uses Apache HttpClient 5 and WebSocket uses JDK HttpClient. Both reject redirects.
-- The video cache is scoped to environment, account, and channel. The SDK revalidates with `ETag` after the soft expiration and removes the cached body at the hard expiration. Concurrent video queries on the same client share a request. A file lock protects writes when JVMs share a cache.
-- `watch(event -> ...)` listens to the notification stream for the API key's account. The SDK saves the event ID and cursor and sends an ACK after the callback succeeds. Use the event ID to deduplicate external writes. List change notifications mark the cache for revalidation. If the replay window expires, the SDK rebuilds recent video lists for followed channels before processing subsequent events. Interrupt the listening thread to stop.
-- `UtuNotiException` retains the HTTP status and error code where available and the time when a retry is allowed. When the service is still preparing a video list, it returns `RefreshPending`.
+- Call `me()`, `getAccountQuota()`, `resolveChannel()`, `listSubscriptions()`, `follow()`, `unfollow()`, `getVideos()`, or `watch()`. Threads can share a client. Interrupting a thread cancels its current wait.
+- The default rate is four requests per second, with at least 250 ms between requests. This includes initial authentication, REST calls, retries, and WebSocket handshakes. Authenticated clients for the same environment and account share a dispatch schedule within one JVM. The default 30-second operation deadline includes waiting. Video list requests respect `Retry-After` and `retry_at` and allow up to three attempts. REST uses Apache HttpClient 5, and WebSocket uses the JDK HTTP client. Both refuse redirects.
+- Video cache entries are scoped by environment, account, and channel. At soft expiry, the SDK revalidates with an `ETag`. At hard expiry, it removes the cached body. Overlapping list requests on the same client share work. A file lock protects cache writes when JVMs share a cache directory.
+- `watch(event -> ...)` uses the notification stream associated with the API key's account. The SDK saves the event ID and cursor and sends an ACK after the callback succeeds. Use the event ID to deduplicate external side effects. List changes mark cached data for revalidation. If the replay window expires, the SDK rebuilds the followed channels' recent video lists before processing subsequent events. Interrupt the thread running `watch` to stop receiving events.
+- `UtuNotiException` preserves the error code, available HTTP status, and applicable retry time. If the service is still refreshing videos, the SDK provides a `RefreshPending` exception.
+
+## Event selection and seven-day recovery
+
+The filtered watch and recovery methods are available in Cloud SDK v0.2.0 with a compatible utu-noti service.
+
+```java
+import com.utunoti.sdk.Models.EventType;
+import java.util.Set;
+
+client.watch(event -> System.out.println(event.eventId()),
+        Set.of(EventType.VIDEO_PUBLISHED), "video-worker");
+```
+
+Omitting the watch options preserves callbacks for new videos and updates. Supply `Set.of()` to pause both callbacks. An explicit selection belongs to an account, notification stream, and consumer. Newly enabled types start at the server's current sequence. Restarting with the same selection keeps the original boundaries and resumes from the local checkpoint. List changes still invalidate cached videos. Skipped events are acknowledged, and failed callbacks leave the event available for WebSocket replay.
+
+```java
+String cursor = null;
+boolean more;
+do {
+    var page = client.pullEvents(Set.of(EventType.VIDEO_PUBLISHED, EventType.VIDEO_UPDATED),
+            cursor, 50, "video-worker");
+    if (page.gap() != null) {
+        System.err.println("History available since " + page.gap().availableSince());
+    }
+    for (var event : page.events()) {
+        System.out.println(event.eventId()); // Replace with durable, idempotent processing.
+    }
+    cursor = page.nextCursor();
+    if (cursor != null) client.ackEvents(cursor, "video-worker");
+    more = page.hasMore();
+} while (more);
+```
+
+A new pull query defaults to published videos. A consumer's first pull can register the requested types. Later pulls query the requested types that are already enabled. Call `configureEventTypes()` to change a consumer's selection without a watcher, then request the types you want to retrieve. Confirm completed pages in order. You can retry acknowledgment with the same cursor. Restart a pull without a cursor to continue from confirmed progress, which remains separate from the WebSocket cursor. Use the event ID to avoid duplicate side effects.
+
+Automatic WebSocket replay covers up to 24 hours. Explicit pulls can recover up to seven days of retained, authorized events. If `gap()` is present, consider rebuilding your current view with `listSubscriptions()` and `getVideos()`. The rebuild refreshes your current view of each channel.
+
+Run `mvn -q compile exec:java -Dexec.mainClass=com.utunoti.sdk.EventRecoveryExample -Dexec.args=pull` against a matching service. Use `-Dexec.args=watch` to run the filtered watcher.
 
 ## Local integration example
 
-Start the local test service and set these variables. The example checks quota, resolves a channel, subscribes, performs concurrent reads, retrieves recent videos, and removes the subscription it created.
+Start the project's local test service and set the environment variables below. The example checks quota, resolves and follows a channel, runs concurrent reads, fetches recent videos, and removes any subscription it created.
 
 ```sh
 export UTUNOTI_BASE_URL=http://127.0.0.1:8080
@@ -61,4 +86,4 @@ export UTUNOTI_CACHE_DIR="$(mktemp -d)"
 mvn -q compile exec:java -Dexec.mainClass=com.utunoti.sdk.Smoke
 ```
 
-Set `UTUNOTI_SMOKE_NOTIFY=1` with the shared notification test service to verify ACKs, reconnection, and duplicate handling.
+Set `UTUNOTI_SMOKE_NOTIFY=1` with the shared notification fixture to verify acknowledgments, reconnection, and deduplication.
