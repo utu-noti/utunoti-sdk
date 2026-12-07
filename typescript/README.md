@@ -4,7 +4,7 @@ Use a utu-noti API key to find recent videos, manage followed channels, and rece
 
 ## Installation and configuration
 
-Download the archive from the [utu-noti Cloud SDK v0.3.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.0), then run `npm install ./utunoti-0.3.0.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
+Download the archive from the [utu-noti Cloud SDK v0.3.1 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.1), then run `npm install ./utunoti-0.3.1.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -48,7 +48,9 @@ try {
 
 Start with `await client.getVideoPage(channelId)`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `getVideoPage(channelId, cursor)` until it is absent.
 
-Then use `await client.getVideoChanges(channelId, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with the pending result's `retry_at`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
+Your application keeps and passes each page cursor. The service caches each channel page for 24 hours after a successful refresh. A YouTube update can expire the cache sooner. On a cache miss, the service fetches only the requested page. If the cursor refers to a page that is no longer available, the SDK returns an empty video page with no next cursor. After a WebSocket or webhook notification, you can reuse your cursor or request the first page again to see recent changes.
+
+Then use `await client.getVideoChanges(channelId, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with the pending result's `retry_at`. Retry the same cursor after the indicated time. When the service returns HTTP 410 for a change page, restart with the first video page. A change page can also indicate that the video catalog needs to be refreshed.
 
 ## Notifications
 

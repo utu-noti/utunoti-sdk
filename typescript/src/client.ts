@@ -11,6 +11,8 @@ import { Storage } from "./storage.js";
 import { cachePolicy, endpoint, header, type Response, retryAt, Transport } from "./transport.js";
 import { receiveNotifications, type NotificationHandler } from "./watch.js";
 
+const MAX_CATALOG_CURSOR_LENGTH = 12 * 1024;
+
 export interface ClientOptions {
   apiKey?: string;
   baseUrl?: string;
@@ -328,7 +330,7 @@ export class UtuNotiClient {
   }
 
   #catalogQuery(cursor: string): string {
-    if (typeof cursor !== "string" || !cursor || cursor.length > 1024 || this.#transport.containsKey(cursor)) {
+    if (typeof cursor !== "string" || !cursor || cursor.length > MAX_CATALOG_CURSOR_LENGTH || this.#transport.containsKey(cursor)) {
       throw new UtuNotiError("INVALID_ARGUMENT");
     }
     return "?" + new URLSearchParams({ cursor });

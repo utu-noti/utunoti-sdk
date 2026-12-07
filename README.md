@@ -4,26 +4,26 @@ Use the utu-noti SDK to receive notifications for new YouTube videos, retrieve r
 
 ## Download and install
 
-[GitHub Releases v0.3.0](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.0) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/SHA256SUMS) to verify them.
+[GitHub Releases v0.3.1](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.1) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/SHA256SUMS) to verify them.
 
 | Language | Download | Installation and examples |
 | --- | --- | --- |
-| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-0.3.0-py3-none-any.whl) | [Python package and CLI](python/README.md) |
-| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-0.3.0.tgz) | [Node.js package](typescript/README.md) |
-| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-go-0.3.0.zip) | [Go module and go get](go/README.md) |
-| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-rust-0.3.0.zip) | [Cargo path dependency](rust/README.md) |
-| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-php-0.3.0.zip) | [Composer package](php/README.md) |
-| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-java-0.3.0.zip) | [Maven package](java/README.md) |
+| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-0.3.1-py3-none-any.whl) | [Python package and CLI](python/README.md) |
+| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-0.3.1.tgz) | [Node.js package](typescript/README.md) |
+| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-go-0.3.1.zip) | [Go module and go get](go/README.md) |
+| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-rust-0.3.1.zip) | [Cargo path dependency](rust/README.md) |
+| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-php-0.3.1.zip) | [Composer package](php/README.md) |
+| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-java-0.3.1.zip) | [Maven package](java/README.md) |
 
-Clone the public repository at the `v0.3.0` tag to work with this version of the source.
+Clone the public repository at the `v0.3.1` tag to work with this version of the source.
 
 ```sh
-git clone --branch v0.3.0 https://github.com/utu-noti/utunoti-sdk.git
+git clone --branch v0.3.1 https://github.com/utu-noti/utunoti-sdk.git
 ```
 
 ## Video catalog and changes
 
-Cloud SDK v0.3.0 adds video catalog pages and changes in all six languages. These methods require a compatible utu-noti service. Each page returns up to 50 entries.
+Cloud SDK v0.3.1 supports catalog page cursors up to 12 KiB in all six languages. The catalog methods require a compatible utu-noti service. Each page returns up to 50 entries.
 
 | Language | Video pages | Catalog changes |
 | --- | --- | --- |
@@ -31,9 +31,10 @@ Cloud SDK v0.3.0 adds video catalog pages and changes in all six languages. Thes
 | [JavaScript / TypeScript](typescript/README.md), [PHP](php/README.md), and [Java](java/README.md) | `getVideoPage` | `getVideoChanges` |
 | [Go](go/README.md) | `GetVideoPage` | `GetVideoChanges` |
 
-1. Request the first page without a cursor. Save its `change_cursor` and use each `next_cursor` to read the remaining pages. If a page is being prepared, wait until the supplied retry time and retry that page.
-2. Once the catalog is loaded, read changes from the original `change_cursor`. Apply each `upsert` or `remove` in order, then save the returned `next_cursor`. Continue while `has_more` is true.
-3. If `refresh_required` is true, request a video page to trigger a refresh. Start again from the first page if the service reports a changed list revision or an expired catalog cursor.
+1. Omit the page cursor to request the first page. Keep each `next_cursor` in your application and pass it when you need that page.
+2. The service shares each channel page across callers for 24 hours from a successful refresh. A WebSub notification can expire the cache sooner. Only the requested page is refreshed. If a page is being prepared, retry the same cursor at the time supplied with HTTP 202.
+3. If the service can no longer resolve the position in a page cursor, it returns HTTP 200 with an empty `items` array and a null `next_cursor`. Start again from the first page when you need the latest listing.
+4. Read catalog changes from the first page's `change_cursor`. Apply each `upsert` or `remove`, save the returned cursor, and continue while `has_more` is true. If a change cursor returns HTTP 410, begin again from the first video page. If `refresh_required` is true, request a video page to trigger a refresh.
 
 ## Event selection and recovery
 

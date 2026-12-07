@@ -27,6 +27,9 @@ from .storage import CacheEntry, CacheKey, Snapshot, Store
 from .transport import RequestPacer, Response, Transport, cache_policy, endpoint, retry_after
 
 
+_MAX_CATALOG_CURSOR_LENGTH = 12 * 1024
+
+
 @dataclass
 class _Flight[T]:
     task: asyncio.Task[T]
@@ -351,7 +354,11 @@ class UtuNotiClient:
             )
 
     def _catalog_cursor(self, cursor: str) -> str:
-        if not isinstance(cursor, str) or not 1 <= len(cursor) <= 1024 or self._transport.contains_key(cursor):
+        if (
+            not isinstance(cursor, str)
+            or not 1 <= len(cursor) <= _MAX_CATALOG_CURSOR_LENGTH
+            or self._transport.contains_key(cursor)
+        ):
             raise UtuNotiError("INVALID_ARGUMENT")
         return cursor
 

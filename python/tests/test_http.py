@@ -73,7 +73,7 @@ class FakeCore:
     async def start(self) -> str:
         app = web.Application()
         app.router.add_route("*", "/{path:.*}", self.handle)
-        runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.1)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.1, max_line_size=16 * 1024)
         await runner.setup()
         self.runner = runner
         site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -264,6 +264,7 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_pages_and_changes_use_fresh_cursor_requests(self):
         calls = []
         cursor = "page+/="
+        missing_cursor = "a" * (12 * 1024)
         item = {"video_id": VIDEO, "title": "Catalog video", "published_at": utc(START),
                 "url": f"https://www.youtube.com/watch?v={VIDEO}"}
 
@@ -275,8 +276,9 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
                 return web.json_response({"code": "LIST_REFRESH_PENDING"}, status=202, headers={"Retry-After": "12"})
             if supplied == "stale":
                 return problem(409, "LIST_REVISION_CHANGED")
-            self.assertIn(supplied, (None, cursor))
-            return web.json_response({"channel_id": CHANNEL, "items": [item],
+            self.assertIn(supplied, (None, cursor, missing_cursor))
+            items = [] if supplied == missing_cursor else [item]
+            return web.json_response({"channel_id": CHANNEL, "items": items,
                                       "next_cursor": cursor if supplied is None else None,
                                       "change_cursor": "changes-start", "history_status": "ready"})
 
@@ -298,6 +300,10 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
             first = await client.get_video_page(CHANNEL)
             self.assertEqual(first.next_cursor, cursor)
             self.assertIsNone((await client.get_video_page(CHANNEL, first.next_cursor)).next_cursor)
+            empty = await client.get_video_page(CHANNEL, missing_cursor)
+            self.assertFalse(empty.items)
+            self.assertIsNone(empty.next_cursor)
+            self.assertEqual(empty.change_cursor, first.change_cursor)
             updates = await client.get_video_changes(CHANNEL, first.change_cursor)
             self.assertTrue(updates.refresh_required)
             self.assertEqual(updates.items[0].sequence, "9007199254740993")
@@ -310,7 +316,7 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
                 await client.get_video_changes(CHANNEL, "expired")
             self.assertEqual(expired.exception.status, 410)
             self.assertEqual(expired.exception.code, "CATALOG_CURSOR_EXPIRED")
-        self.assertEqual(calls, [None, None, cursor, "stale"])
+        self.assertEqual(calls, [None, None, cursor, missing_cursor, "stale"])
 
     async def test_sdk_account_quota_is_typed_fresh_and_only_reads_usage(self):
         quota = dict(QUOTA)

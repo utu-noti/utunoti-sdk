@@ -7,7 +7,7 @@ mvn verify
 mvn install
 ```
 
-Maven installs the local build using the version in `pom.xml`. The published v0.3.0 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.3.0`.
+Maven installs the local build using the version in `pom.xml`. The published v0.3.1 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.3.1`.
 
 ## Usage
 
@@ -40,7 +40,9 @@ try (var client = new UtuNotiClient()) {
 
 Start with `client.getVideoPage(channelId)`. Each page contains up to 50 available videos. Save the first page's `changeCursor()` and pass each `nextCursor()` to `getVideoPage(channelId, cursor)` until it is absent.
 
-Then use `client.getVideoChanges(channelId, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `UtuNotiException.RefreshPending.retryAt()`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
+Your application keeps and passes each page cursor. The service caches each channel page for 24 hours after a successful refresh. A YouTube update can expire the cache sooner. On a cache miss, the service fetches only the requested page. If the cursor refers to a page that is no longer available, the SDK returns an empty video page with no next cursor. After a WebSocket or webhook notification, you can reuse your cursor or request the first page again to see recent changes.
+
+Then use `client.getVideoChanges(channelId, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `UtuNotiException.RefreshPending.retryAt()`. Retry the same cursor after the indicated time. When the service returns HTTP 410 for a change page, restart with the first video page. A change page can also indicate that the video catalog needs to be refreshed.
 
 ## Event selection and seven-day recovery
 

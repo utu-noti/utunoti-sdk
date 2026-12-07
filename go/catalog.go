@@ -7,6 +7,8 @@ import (
 	"strconv"
 )
 
+const maxCatalogCursorLength = 12 * 1024
+
 // VideoPage is one page of the channel catalog. ChangeCursor starts change
 // synchronization after the caller has processed the catalog pages.
 type VideoPage struct {
@@ -124,7 +126,7 @@ func (c *Client) GetVideoChanges(ctx context.Context, channel, cursor string) (V
 }
 
 func (c *Client) catalogPath(channel, operation, cursor string) (string, error) {
-	if !c.validChannel(channel) || len(cursor) > 1024 || cursor != "" && containsKey(c.apiKey, cursor) {
+	if !c.validChannel(channel) || len(cursor) > maxCatalogCursorLength || cursor != "" && containsKey(c.apiKey, cursor) {
 		return "", sdkError("INVALID_ARGUMENT")
 	}
 	path := "/v1/channels/" + channel + operation

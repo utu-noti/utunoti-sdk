@@ -15,6 +15,7 @@ use crate::{
 };
 
 const EXPIRES: &str = "utunoti-data-expires-at";
+const MAX_CATALOG_CURSOR_LENGTH: usize = 12 * 1024;
 const ATTEMPTS: u32 = 3;
 
 impl Client {
@@ -85,7 +86,7 @@ impl Client {
         self.check_channel(channel_id)?;
         let mut path = format!("/v1/channels/{channel_id}{operation}");
         if let Some(cursor) = cursor {
-            if cursor.is_empty() || cursor.len() > 1024 || self.0.transport.contains_key(cursor) {
+            if cursor.is_empty() || cursor.len() > MAX_CATALOG_CURSOR_LENGTH || self.0.transport.contains_key(cursor) {
                 return Err(Error::new("INVALID_ARGUMENT"));
             }
             path.push('?');

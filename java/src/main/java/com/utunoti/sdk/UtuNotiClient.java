@@ -55,6 +55,7 @@ public final class UtuNotiClient implements AutoCloseable {
     record VideoKey(Authorization auth, String channel) {}
     record EventSelection(String resumeCursor, Map<String, Long> enabledAfter) {}
 
+    private static final int MAX_CATALOG_CURSOR_LENGTH = 12 * 1024;
     private static final String DEFAULT_CONSUMER = "default";
 
     final URI base;
@@ -294,7 +295,7 @@ public final class UtuNotiClient implements AutoCloseable {
     }
 
     private String catalogQuery(String cursor) throws UtuNotiException {
-        if (cursor == null || cursor.isEmpty() || cursor.length() > 1024 || Wire.hasKey(cursor, key)) {
+        if (cursor == null || cursor.isEmpty() || cursor.length() > MAX_CATALOG_CURSOR_LENGTH || Wire.hasKey(cursor, key)) {
             throw new UtuNotiException("INVALID_ARGUMENT");
         }
         return "?cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8);

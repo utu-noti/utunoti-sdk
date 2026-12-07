@@ -84,6 +84,11 @@ try {
                 || $client->getVideoPage($channel, $first['next_cursor'])['next_cursor'] !== null) {
                 throw new LogicException('Unexpected catalog page');
             }
+            $empty = $client->getVideoPage($channel, str_repeat('a', 12 * 1024));
+            if ($empty['items'] !== [] || $empty['next_cursor'] !== null
+                || $empty['change_cursor'] !== $first['change_cursor']) {
+                throw new LogicException('Unexpected response for a missing catalog position');
+            }
             $changes = $client->getVideoChanges($channel, $first['change_cursor']);
             if (!$changes['refresh_required'] || $changes['items'][0]['sequence'] !== '9007199254740993'
                 || $changes['items'][0]['operation'] !== 'remove') {

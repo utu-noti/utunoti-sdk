@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -104,6 +105,7 @@ func TestPacingAcrossVerifiedClientsAndQueueCancellation(t *testing.T) {
 
 func TestCatalogPagingUsesFreshRequestsAndPreservesErrors(t *testing.T) {
 	const cursor = "page+/="
+	missingCursor := strings.Repeat("a", 12*1024)
 	item := Video{"00000000001", "Catalog fixture", time.Now().UTC(), "https://www.youtube.com/watch?v=00000000001"}
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +121,8 @@ func TestCatalogPagingUsesFreshRequestsAndPreservesErrors(t *testing.T) {
 			if n == 1 {
 				w.Header().Set("Retry-After", "12")
 				jsonResponse(w, 202, map[string]string{"code": "LIST_REFRESH_PENDING"})
+			} else if token == missingCursor {
+				jsonResponse(w, 200, VideoPage{testChannel, []Video{}, nil, "changes-start", "ready"})
 			} else if token == "stale" {
 				jsonResponse(w, 409, map[string]string{"code": "LIST_REVISION_CHANGED"})
 			} else {
@@ -161,6 +165,10 @@ func TestCatalogPagingUsesFreshRequestsAndPreservesErrors(t *testing.T) {
 	if err != nil || last.NextCursor != nil {
 		t.Fatalf("last page: %+v %v", last, err)
 	}
+	empty, err := client.GetVideoPage(ctx, testChannel, missingCursor)
+	if err != nil || len(empty.Items) != 0 || empty.NextCursor != nil || empty.ChangeCursor != first.ChangeCursor {
+		t.Fatalf("missing catalog position: %+v %v", empty, err)
+	}
 	changes, err := client.GetVideoChanges(ctx, testChannel, first.ChangeCursor)
 	if err != nil || !changes.RefreshRequired || len(changes.Items) != 1 || changes.Items[0].Sequence != "9007199254740993" {
 		t.Fatalf("changes: %+v %v", changes, err)
@@ -172,7 +180,7 @@ func TestCatalogPagingUsesFreshRequestsAndPreservesErrors(t *testing.T) {
 	if _, err := client.GetVideoChanges(ctx, testChannel, "expired"); !errors.As(err, &problem) || problem.Status != 410 || problem.Code != "CATALOG_CURSOR_EXPIRED" {
 		t.Fatalf("expired cursor: %v", err)
 	}
-	if requests.Load() != 4 {
+	if requests.Load() != 5 {
 		t.Fatalf("page request count %d", requests.Load())
 	}
 }

@@ -4,7 +4,7 @@ Requires Python 3.12 or later. Sign in to the utu-noti website with Google and c
 
 ## Installation and first query
 
-Download the wheel from the [utu-noti Cloud SDK v0.3.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.0), then run `python -m pip install ./utunoti-0.3.0-py3-none-any.whl`. To use the current source with a compatible local Core, run `python -m pip install .` from this directory. Use `python -m build` to build a wheel and source distribution.
+Download the wheel from the [utu-noti Cloud SDK v0.3.1 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.1), then run `python -m pip install ./utunoti-0.3.1-py3-none-any.whl`. To use the current source with a compatible local Core, run `python -m pip install .` from this directory. Use `python -m build` to build a wheel and source distribution.
 
 Set `UTUNOTI_API_KEY` and `UTUNOTI_BASE_URL`. Use an HTTPS origin such as `https://api.example.invalid`. For local testing, you can use a loopback HTTP origin such as `http://127.0.0.1:8787`. Set `UTUNOTI_REGISTRATION_URL` to specify a separate sign-in URL. By default, the SDK uses the URL returned by the service or `/login` on the configured API origin.
 
@@ -69,7 +69,9 @@ Run `examples/query.py` and `examples/watch.py` directly. The loopback receiver 
 
 Start with `await client.get_video_page(channel_id)`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `get_video_page(channel_id, cursor)` until it is absent.
 
-Then use `await client.get_video_changes(channel_id, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `RefreshPending.retry_at`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
+Your application keeps and passes each page cursor. The service caches each channel page for 24 hours after a successful refresh. A YouTube update can expire the cache sooner. On a cache miss, the service fetches only the requested page. If the cursor refers to a page that is no longer available, the SDK returns an empty video page with no next cursor. After a WebSocket or webhook notification, you can reuse your cursor or request the first page again to see recent changes.
+
+Then use `await client.get_video_changes(channel_id, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `RefreshPending.retry_at`. Retry the same cursor after the indicated time. When the service returns HTTP 410 for a change page, restart with the first video page. A change page can also indicate that the video catalog needs to be refreshed.
 
 ## Event filtering and recovery
 

@@ -156,7 +156,9 @@ async fn rest(State(data): State<Arc<StateData>>, request: Request) -> Response 
             match cursor.as_deref() {
                 Some("stale") => problem(409, "LIST_REVISION_CHANGED", None),
                 Some("pending") => problem(202, "LIST_REFRESH_PENDING", Some("12")),
-                None | Some("page+/=") => Json(json!({
+                token if token.is_none_or(|token| {
+                    token == "page+/=" || (token.len() == 12 * 1024 && token.bytes().all(|byte| byte == b'a'))
+                }) => Json(json!({
                     "channel_id": CHANNEL, "items": [], "history_status": "ready",
                     "next_cursor": cursor.is_none().then_some("page+/="), "change_cursor": "changes-start"
                 })).into_response(),
@@ -246,6 +248,13 @@ async fn catalog_paging_uses_fresh_requests_and_typed_responses() {
         panic!("expected a catalog page");
     };
     assert_eq!(last.next_cursor, None);
+    let missing_cursor = "a".repeat(12 * 1024);
+    let VideoPageResult::Ready(empty) = client.get_video_page(CHANNEL, Some(&missing_cursor)).await.unwrap() else {
+        panic!("expected an empty catalog page");
+    };
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_cursor, None);
+    assert_eq!(empty.change_cursor, first.change_cursor);
     let changes = client.get_video_changes(CHANNEL, &first.change_cursor).await.unwrap();
     assert!(changes.refresh_required);
     assert_eq!(changes.items[0].operation, VideoChangeOperation::Remove);

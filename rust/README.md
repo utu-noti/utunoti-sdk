@@ -44,7 +44,9 @@ client.watch(|event| async move {
 
 Start with `client.get_video_page(channel_id, None).await`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `get_video_page(channel_id, Some(cursor))` until it is absent.
 
-Then use `client.get_video_changes(channel_id, cursor).await` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `VideoPageResult::Pending` and its `retry_at`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
+Your application keeps and passes each page cursor. The service caches each channel page for 24 hours after a successful refresh. A YouTube update can expire the cache sooner. On a cache miss, the service fetches only the requested page. If the cursor refers to a page that is no longer available, the SDK returns an empty video page with no next cursor. After a WebSocket or webhook notification, you can reuse your cursor or request the first page again to see recent changes.
+
+Then use `client.get_video_changes(channel_id, cursor).await` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `VideoPageResult::Pending` and its `retry_at`. Retry the same cursor after the indicated time. When the service returns HTTP 410 for a change page, restart with the first video page. A change page can also indicate that the video catalog needs to be refreshed.
 
 ## Event selection and recovery
 

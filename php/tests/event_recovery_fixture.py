@@ -18,6 +18,7 @@ AT = "2026-01-01T01:02:03Z"
 GAP = {"reason": "history_unavailable", "available_since": AT}
 KEY = "fixture-valid-key"
 BOUNDARY = 9_007_199_254_740_992
+MISSING_CATALOG_CURSOR = "a" * (12 * 1024)
 
 
 def event(kind, event_id):
@@ -70,7 +71,7 @@ class Fixture:
                                              headers={"Retry-After": "12"})
                 if cursor == "stale":
                     return web.json_response({"code": "LIST_REVISION_CHANGED"}, status=409)
-                assert cursor in (None, "page+/=")
+                assert cursor in (None, "page+/=", MISSING_CATALOG_CURSOR)
                 return web.json_response({
                     "channel_id": CHANNEL, "items": [], "history_status": "ready",
                     "next_cursor": "page+/=" if cursor is None else None, "change_cursor": "changes-start",
@@ -185,7 +186,7 @@ class Fixture:
 
 async def check(directory, command, named_watch, catalog):
     fixture = Fixture()
-    runner = web.AppRunner(fixture.app)
+    runner = web.AppRunner(fixture.app, max_line_size=16 * 1024)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()

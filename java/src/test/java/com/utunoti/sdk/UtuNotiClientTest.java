@@ -128,6 +128,7 @@ class UtuNotiClientTest {
     }
 
     @Test void readsCatalogPagesAndChangesWithTypedPendingAndExpiry() throws Exception {
+        String missingCursor = "a".repeat(12 * 1024);
         try (var server = new Server(exchange -> {
             String path = exchange.getRequestURI().getPath();
             String query = exchange.getRequestURI().getQuery();
@@ -139,7 +140,7 @@ class UtuNotiClientTest {
                 } else if ("cursor=stale".equals(query)) {
                     respond(exchange, 409, Map.of("code", "LIST_REVISION_CHANGED"));
                 } else {
-                    assertTrue(query == null || "cursor=page+/=".equals(query));
+                    assertTrue(query == null || "cursor=page+/=".equals(query) || ("cursor=" + missingCursor).equals(query));
                     var page = Wire.JSON.createObjectNode().put("channel_id", CHANNEL)
                             .put("history_status", "ready").put("change_cursor", "changes-start");
                     page.putArray("items");
@@ -166,6 +167,10 @@ class UtuNotiClientTest {
             var first = client.getVideoPage(CHANNEL);
             assertEquals("page+/=", first.nextCursor());
             assertNull(client.getVideoPage(CHANNEL, first.nextCursor()).nextCursor());
+            var empty = client.getVideoPage(CHANNEL, missingCursor);
+            assertTrue(empty.items().isEmpty());
+            assertNull(empty.nextCursor());
+            assertEquals(first.changeCursor(), empty.changeCursor());
             var changes = client.getVideoChanges(CHANNEL, first.changeCursor());
             assertTrue(changes.refreshRequired());
             assertEquals(Models.VideoChangeOperation.REMOVE, changes.items().get(0).operation());

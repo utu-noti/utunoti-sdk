@@ -18,6 +18,7 @@ use WebSocket\Middleware\PingResponder;
 final class Client
 {
     private const MAX_BODY = 1048576;
+    private const MAX_CATALOG_CURSOR_LENGTH = 12 * 1024;
     public const VIDEO_PUBLISHED = 'video.published';
     public const VIDEO_UPDATED = 'video.updated';
     private Store $store;
@@ -206,7 +207,7 @@ final class Client
 
     private function catalogQuery(string $cursor): string
     {
-        if (strlen($cursor) > 1024) {
+        if (strlen($cursor) > self::MAX_CATALOG_CURSOR_LENGTH) {
             throw new ApiError('INVALID_ARGUMENT');
         }
         $this->validateEventCursor($cursor);
