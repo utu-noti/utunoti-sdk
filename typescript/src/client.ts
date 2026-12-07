@@ -4,7 +4,8 @@ import { join, resolve } from "node:path";
 import type { CacheEntry, CacheKey, Snapshot } from "./database.js";
 import { UtuNotiError } from "./errors.js";
 import * as models from "./models.js";
-import type { AccountQuota, Channel, EventPage, EventType, Identity, JsonObject, RefreshPending, Subscription, VideoList } from "./models.js";
+import type { AccountQuota, Channel, EventPage, EventType, Identity, JsonObject, RefreshPending, Subscription,
+  VideoChanges, VideoList, VideoPage } from "./models.js";
 import { type Account, accountFor, backoff, deadline, delay, Flights, isError, originPacer, type Pacer, rememberAccount, verifiedAccount, waitFor } from "./scheduling.js";
 import { Storage } from "./storage.js";
 import { cachePolicy, endpoint, header, type Response, retryAt, Transport } from "./transport.js";
@@ -253,7 +254,8 @@ export class UtuNotiClient {
   }
 
   async #call<T>(
-    method: "GET" | "POST" | "PUT" | "DELETE", path: string, statuses: readonly number[], decode: (body: JsonObject) => T,
+    method: "GET" | "POST" | "PUT" | "DELETE", path: string, statuses: readonly number[],
+    decode: (body: JsonObject, response: Response) => T,
     options?: OperationOptions, payload?: JsonObject,
   ): Promise<T> {
     const operation = this.#operation(options);
@@ -267,7 +269,7 @@ export class UtuNotiClient {
       if (response.status === 429 && method !== "GET") this.#deferThrottled(pacer, this.#transport.problem(response), 0);
       context.signal.throwIfAborted();
       if (!statuses.includes(response.status)) this.#blockIfUnauthorized(response, session);
-      return response.status === 204 ? decode({}) : this.#decode(response, decode);
+      return response.status === 204 ? decode({}, response) : this.#decode(response, (body) => decode(body, response));
     } finally {
       operation.dispose();
     }
@@ -305,6 +307,31 @@ export class UtuNotiClient {
   async getVideos(channelId: string, options?: OperationOptions): Promise<VideoResult> {
     this.#checkChannel(channelId);
     return this.#videos(channelId, options);
+  }
+
+  /** Reads up to 50 available videos directly from the service. */
+  async getVideoPage(channelId: string, cursor?: string, options?: OperationOptions): Promise<VideoPage | RefreshPending> {
+    this.#checkChannel(channelId);
+    const path = "/v1/channels/" + channelId + "/videos/page" + (cursor === undefined ? "" : this.#catalogQuery(cursor));
+    return this.#call("GET", path, [200, 202], (body, response) => {
+      if (response.status === 200) return models.videoPage(body, channelId);
+      if (body.code !== "LIST_REFRESH_PENDING") throw new TypeError("refresh status");
+      return pending(retryAt(response, body) ?? Date.now() + backoff(0));
+    }, options);
+  }
+
+  /** Reads catalog changes after a cursor returned by the service. */
+  async getVideoChanges(channelId: string, cursor: string, options?: OperationOptions): Promise<VideoChanges> {
+    this.#checkChannel(channelId);
+    const path = "/v1/channels/" + channelId + "/video-changes" + this.#catalogQuery(cursor);
+    return this.#call("GET", path, [200], (body) => models.videoChanges(body, channelId), options);
+  }
+
+  #catalogQuery(cursor: string): string {
+    if (typeof cursor !== "string" || !cursor || cursor.length > 1024 || this.#transport.containsKey(cursor)) {
+      throw new UtuNotiError("INVALID_ARGUMENT");
+    }
+    return "?" + new URLSearchParams({ cursor });
   }
 
   #readCached(entry: CacheEntry, channelId: string): VideoList {

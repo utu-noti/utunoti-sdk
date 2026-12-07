@@ -135,6 +135,84 @@ final class Client
         }
     }
 
+    /**
+     * Read up to 50 available videos directly from the service.
+     * @return array{channel_id: string, items: list<array>, next_cursor: ?string, change_cursor: string, history_status: string}|array{code: 'LIST_REFRESH_PENDING', retry_at: string}
+     */
+    public function getVideoPage(string $channelId, ?string $cursor = null): array
+    {
+        self::validateChannel($channelId);
+        $path = "/v1/channels/$channelId/videos/page" . ($cursor === null ? '' : $this->catalogQuery($cursor));
+        $this->me();
+        [$status, $headers, $raw] = $this->request('GET', $path, self::monotonic() + $this->timeout, null);
+        if ($status === 202) {
+            $pending = self::decode($raw);
+            if (($pending['code'] ?? null) !== 'LIST_REFRESH_PENDING') {
+                throw new ApiError('PROTOCOL_ERROR', 202);
+            }
+            $retry = self::retryAt($headers, $pending) ?? microtime(true) + self::backoff(0);
+            return ['code' => 'LIST_REFRESH_PENDING', 'retry_at' => gmdate('Y-m-d\TH:i:s\Z', (int)ceil($retry))];
+        }
+        if ($status !== 200) {
+            throw $this->problem($status, $headers, $raw);
+        }
+        $page = $this->videoList(self::decode($raw), $channelId);
+        if (count($page['items']) > 50 || !array_key_exists('next_cursor', $page)
+            || ($page['next_cursor'] !== null && (!is_string($page['next_cursor']) || $page['next_cursor'] === ''))) {
+            throw new ApiError('PROTOCOL_ERROR', 200);
+        }
+        self::required($page, 'change_cursor');
+        self::required($page, 'history_status');
+        return $page;
+    }
+
+    /**
+     * Read catalog changes after a cursor returned by the service.
+     * @return array{channel_id: string, items: list<array{sequence: string, video_id: string, operation: 'upsert'|'remove', reason: string, item: ?array}>, next_cursor: string, has_more: bool, refresh_required: bool}
+     */
+    public function getVideoChanges(string $channelId, string $cursor): array
+    {
+        self::validateChannel($channelId);
+        $path = "/v1/channels/$channelId/video-changes" . $this->catalogQuery($cursor);
+        $this->me();
+        $page = $this->call('GET', $path);
+        $items = self::items($page);
+        if (($page['channel_id'] ?? null) !== $channelId || count($items) > 50
+            || !is_bool($page['has_more'] ?? null) || !is_bool($page['refresh_required'] ?? null)) {
+            throw new ApiError('PROTOCOL_ERROR', 200);
+        }
+        self::required($page, 'next_cursor');
+        foreach ($items as $change) {
+            $id = self::required($change, 'video_id');
+            self::required($change, 'reason');
+            $operation = self::required($change, 'operation');
+            if (self::sequence($change['sequence'] ?? null) === '0'
+                || !array_key_exists('item', $change) || !in_array($operation, ['upsert', 'remove'], true)) {
+                throw new ApiError('PROTOCOL_ERROR', 200);
+            }
+            $item = $change['item'];
+            if ($operation === 'remove') {
+                if ($item !== null) {
+                    throw new ApiError('PROTOCOL_ERROR', 200);
+                }
+            } elseif (!is_array($item) || ($item['video_id'] ?? null) !== $id) {
+                throw new ApiError('PROTOCOL_ERROR', 200);
+            } else {
+                self::validateVideo($item);
+            }
+        }
+        return $page;
+    }
+
+    private function catalogQuery(string $cursor): string
+    {
+        if (strlen($cursor) > 1024) {
+            throw new ApiError('INVALID_ARGUMENT');
+        }
+        $this->validateEventCursor($cursor);
+        return '?cursor=' . rawurlencode($cursor);
+    }
+
     private function refresh(string $channelId, float $deadline): array
     {
         $path = "/v1/channels/$channelId/videos";
@@ -745,14 +823,19 @@ final class Client
             throw new ApiError('PROTOCOL_ERROR');
         }
         foreach (self::items($body) as $video) {
-            self::required($video, 'video_id');
-            self::required($video, 'title');
-            self::required($video, 'url');
-            if (self::utc($video['published_at'] ?? null) === null) {
-                throw new ApiError('PROTOCOL_ERROR');
-            }
+            self::validateVideo($video);
         }
         return $body;
+    }
+
+    private static function validateVideo(array $video): void
+    {
+        self::required($video, 'video_id');
+        self::required($video, 'title');
+        self::required($video, 'url');
+        if (self::utc($video['published_at'] ?? null) === null) {
+            throw new ApiError('PROTOCOL_ERROR');
+        }
     }
 
     private static function monotonic(): float

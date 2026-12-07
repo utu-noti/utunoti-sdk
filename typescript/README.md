@@ -4,7 +4,7 @@ Use a utu-noti API key to find recent videos, manage followed channels, and rece
 
 ## Installation and configuration
 
-Download the archive from the [utu-noti Cloud SDK v0.2.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.2.0), then run `npm install ./utunoti-0.2.0.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
+Download the archive from the [utu-noti Cloud SDK v0.3.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.0), then run `npm install ./utunoti-0.3.0.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -43,6 +43,12 @@ try {
 - Network requests, retries, and WebSocket handshakes wait for a dispatch slot. Within one Node.js thread, clients with the same verified service environment and account share a schedule based on the lowest rate configured by those clients. The service enforces quotas across processes.
 - Pass `{ signal: controller.signal }` to cancel an operation. `timeoutMs` defaults to 30 seconds and covers queuing and retries. `connectTimeoutMs` defaults to five seconds. Both constructor options use milliseconds.
 - `UtuNotiError` exposes `code`, `status`, `retry_at`, and `registration_url`. Cancellation propagates the caller's `signal.reason`. The SDK retries safe reads within the remaining deadline according to the server's guidance. It sends each subscribe or unsubscribe request once.
+
+## Paged video catalogs
+
+Start with `await client.getVideoPage(channelId)`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `getVideoPage(channelId, cursor)` until it is absent.
+
+Then use `await client.getVideoChanges(channelId, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with the pending result's `retry_at`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
 
 ## Notifications
 

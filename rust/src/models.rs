@@ -53,6 +53,46 @@ pub struct VideoList {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VideoPage {
+    pub channel_id: String,
+    pub items: Vec<Video>,
+    pub next_cursor: Option<String>,
+    pub change_cursor: String,
+    pub history_status: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VideoPageResult {
+    Ready(VideoPage),
+    Pending(RefreshPending),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoChangeOperation {
+    Upsert,
+    Remove,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VideoChange {
+    pub sequence: String,
+    pub video_id: String,
+    pub operation: VideoChangeOperation,
+    pub reason: String,
+    pub item: Option<Video>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VideoChanges {
+    pub channel_id: String,
+    pub items: Vec<VideoChange>,
+    pub next_cursor: String,
+    pub has_more: bool,
+    pub refresh_required: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RefreshPending {
     pub retry_at: DateTime<Utc>,
 }

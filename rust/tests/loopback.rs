@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
-use utunoti_sdk::{Client, EventKind, PullEventsOptions, Videos, WatchOptions};
+use utunoti_sdk::{Client, EventKind, PullEventsOptions, VideoChangeOperation, VideoPageResult, Videos, WatchOptions};
 
 const CHANNEL: &str = "UC0000000000000000000001";
 const OTHER_CHANNEL: &str = "UC0000000000000000000002";
@@ -148,6 +148,33 @@ async fn rest(State(data): State<Arc<StateData>>, request: Request) -> Response 
                 "limit": 60, "used": 2, "remaining": 58
             })).into_response()
         }
+        _ if path.ends_with("/videos/page") => {
+            assert!(request.headers().get("if-none-match").is_none());
+            let cursor = request.uri().query().and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "cursor")
+            }).map(|(_, value)| value);
+            match cursor.as_deref() {
+                Some("stale") => problem(409, "LIST_REVISION_CHANGED", None),
+                Some("pending") => problem(202, "LIST_REFRESH_PENDING", Some("12")),
+                None | Some("page+/=") => Json(json!({
+                    "channel_id": CHANNEL, "items": [], "history_status": "ready",
+                    "next_cursor": cursor.is_none().then_some("page+/="), "change_cursor": "changes-start"
+                })).into_response(),
+                other => panic!("unexpected catalog cursor {other:?}"),
+            }
+        }
+        _ if path.ends_with("/video-changes") => {
+            match request.uri().query() {
+                Some("cursor=expired") => problem(410, "CATALOG_CURSOR_EXPIRED", None),
+                Some("cursor=changes-start") => Json(json!({
+                    "channel_id": CHANNEL, "items": [{
+                        "sequence": "9007199254740993", "video_id": "00000000001", "operation": "remove",
+                        "reason": "unavailable", "item": null,
+                    }], "next_cursor": "changes-next", "has_more": false, "refresh_required": true,
+                })).into_response(),
+                other => panic!("unexpected changes query {other:?}"),
+            }
+        }
         _ if path.ends_with("/videos") => {
             let channel = path.split('/').nth(3).unwrap();
             let mode = data.behavior.load(Ordering::SeqCst);
@@ -205,6 +232,34 @@ fn problem(status: u16, code: &str, retry: Option<&str>) -> Response {
             .insert("retry-after", retry.parse().unwrap());
     }
     response
+}
+
+#[tokio::test]
+async fn catalog_paging_uses_fresh_requests_and_typed_responses() {
+    let fixture = Fixture::start().await;
+    let client = fixture.client(KEY, 100.0, Duration::from_secs(5));
+    let VideoPageResult::Ready(first) = client.get_video_page(CHANNEL, None).await.unwrap() else {
+        panic!("expected a catalog page");
+    };
+    assert_eq!(first.next_cursor.as_deref(), Some("page+/="));
+    let VideoPageResult::Ready(last) = client.get_video_page(CHANNEL, first.next_cursor.as_deref()).await.unwrap() else {
+        panic!("expected a catalog page");
+    };
+    assert_eq!(last.next_cursor, None);
+    let changes = client.get_video_changes(CHANNEL, &first.change_cursor).await.unwrap();
+    assert!(changes.refresh_required);
+    assert_eq!(changes.items[0].operation, VideoChangeOperation::Remove);
+    assert_eq!(changes.items[0].sequence, "9007199254740993");
+    let VideoPageResult::Pending(pending) = client.get_video_page(CHANNEL, Some("pending")).await.unwrap() else {
+        panic!("expected a pending catalog response");
+    };
+    assert!(pending.retry_at > Utc::now() + TimeDelta::seconds(10));
+    let stale = client.get_video_page(CHANNEL, Some("stale")).await.unwrap_err();
+    assert_eq!(stale.status, Some(409));
+    assert_eq!(stale.code, "LIST_REVISION_CHANGED");
+    let expired = client.get_video_changes(CHANNEL, "expired").await.unwrap_err();
+    assert_eq!(expired.status, Some(410));
+    assert_eq!(expired.code, "CATALOG_CURSOR_EXPIRED");
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@ from . import models
 from .errors import UtuNotiError
 from .models import (
     Channel, Event, EventPage, EventType, Identity, RefreshPending, Subscription, VideoList, as_utc, timestamp,
+    VideoChanges, VideoPage,
 )
 from .storage import CacheEntry, CacheKey, Snapshot, Store
 from .transport import RequestPacer, Response, Transport, cache_policy, endpoint, retry_after
@@ -261,16 +262,23 @@ class UtuNotiClient:
             raise UtuNotiError("PROTOCOL_ERROR", status=response.status) from None
         return body
 
-    async def _call[T](
-        self, method: str, path: str, expected: set[int],
-        decoder: Callable[[dict], T], payload: dict | None = None,
-    ) -> T:
+    async def _call_response(
+        self, method: str, path: str, expected: set[int], payload: dict | None = None,
+        *, query: dict[str, str] | None = None,
+    ) -> Response:
         await self._me()
         revision = self._auth_revision
-        response = await self._transport.request(method, path, payload=payload, timeout=self._timeout)
+        response = await self._transport.request(method, path, payload=payload, timeout=self._timeout, query=query)
         if response.status not in expected:
             raise self._checked_problem(response)
         self._guard_auth(revision)
+        return response
+
+    async def _call[T](
+        self, method: str, path: str, expected: set[int],
+        decoder: Callable[[dict], T], payload: dict | None = None, *, query: dict[str, str] | None = None,
+    ) -> T:
+        response = await self._call_response(method, path, expected, payload, query=query)
         try:
             return decoder(self._body(response) if response.status != 204 else {})
         except ValueError:
@@ -313,6 +321,39 @@ class UtuNotiClient:
         async with self._operation():
             self._check_channel(channel_id)
             return await self._get_videos(channel_id)
+
+    async def get_video_page(self, channel_id: str, cursor: str | None = None) -> VideoPage | RefreshPending:
+        """Read up to 50 currently available videos directly from the service."""
+        async with self._operation():
+            self._check_channel(channel_id)
+            query = None if cursor is None else {"cursor": self._catalog_cursor(cursor)}
+            response = await self._call_response(
+                "GET", f"/v1/channels/{channel_id}/videos/page", {200, 202}, query=query,
+            )
+            raw = self._body(response)
+            try:
+                if response.status == 202:
+                    if raw.get("code") != "LIST_REFRESH_PENDING":
+                        raise ValueError("refresh status")
+                    retry = retry_after(response.headers, raw, self._clock())
+                    return RefreshPending(as_utc(retry if retry is not None else self._clock() + self._backoff(0)))
+                return models.video_page(raw, channel_id)
+            except ValueError:
+                raise UtuNotiError("PROTOCOL_ERROR", status=response.status) from None
+
+    async def get_video_changes(self, channel_id: str, cursor: str) -> VideoChanges:
+        """Read a page of catalog changes after a cursor returned by the service."""
+        async with self._operation():
+            self._check_channel(channel_id)
+            return await self._call(
+                "GET", f"/v1/channels/{channel_id}/video-changes", {200},
+                lambda body: models.video_changes(body, channel_id), query={"cursor": self._catalog_cursor(cursor)},
+            )
+
+    def _catalog_cursor(self, cursor: str) -> str:
+        if not isinstance(cursor, str) or not 1 <= len(cursor) <= 1024 or self._transport.contains_key(cursor):
+            raise UtuNotiError("INVALID_ARGUMENT")
+        return cursor
 
     async def _get_videos(
         self, channel_id: str, *, force: bool = False, background: bool = False,

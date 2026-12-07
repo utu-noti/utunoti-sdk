@@ -5,6 +5,50 @@ import { UtuNotiError } from "utunoti";
 import { Pacer } from "../dist/scheduling.js";
 import { cache, channelId, fixture, identity, quota, send, subscription, videoList } from "./fixtures.mjs";
 
+test("reads catalog pages and changes directly and preserves pending and expired cursors", async (t) => {
+  const pageCalls = [];
+  const cursor = "page+/=";
+  const video = { video_id: "00000000001", title: "fixture", published_at: "2026-01-01T01:02:03Z",
+    url: "https://www.youtube.com/watch?v=00000000001" };
+  const service = await fixture(t, (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const token = url.searchParams.get("cursor");
+    if (url.pathname.endsWith("/videos/page")) {
+      assert.equal(req.headers["if-none-match"], undefined);
+      pageCalls.push(token);
+      if (pageCalls.length === 1) send(res, 202, { code: "LIST_REFRESH_PENDING" }, { "retry-after": "12" });
+      else if (token === "stale") send(res, 409, { code: "LIST_REVISION_CHANGED" });
+      else {
+        assert.ok(token === null || token === cursor);
+        send(res, 200, { channel_id: channelId, items: [video], next_cursor: token === null ? cursor : null,
+          change_cursor: "changes-start", history_status: "ready" });
+      }
+    } else if (url.pathname.endsWith("/video-changes")) {
+      if (token === "expired") send(res, 410, { code: "CATALOG_CURSOR_EXPIRED" });
+      else {
+        assert.equal(token, "changes-start");
+        send(res, 200, { channel_id: channelId, items: [{ sequence: "9007199254740993", video_id: video.video_id,
+          operation: "upsert", reason: "changed", item: video }], next_cursor: "changes-next",
+          has_more: false, refresh_required: true });
+      }
+    } else return false;
+  });
+  const client = service.client();
+  const pending = await client.getVideoPage(channelId);
+  assert.equal(pending.code, "LIST_REFRESH_PENDING");
+  assert.ok(Date.parse(pending.retry_at) > Date.now() + 10_000);
+  const first = await client.getVideoPage(channelId);
+  assert.equal(first.next_cursor, cursor);
+  assert.equal((await client.getVideoPage(channelId, cursor)).next_cursor, null);
+  const changes = await client.getVideoChanges(channelId, first.change_cursor);
+  assert.equal(changes.items[0].sequence, "9007199254740993");
+  assert.deepEqual(changes.items[0].item, video);
+  assert.equal(changes.refresh_required, true);
+  await assert.rejects(client.getVideoPage(channelId, "stale"), { status: 409, code: "LIST_REVISION_CHANGED" });
+  await assert.rejects(client.getVideoChanges(channelId, "expired"), { status: 410, code: "CATALOG_CURSOR_EXPIRED" });
+  assert.deepEqual(pageCalls, [null, null, cursor, "stale"]);
+});
+
 test("paces REST through two verified clients and rejects an expired queue entry before sending", async (t) => {
   const sentAt = [];
   let received = 0;

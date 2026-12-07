@@ -261,6 +261,57 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(auth == f"Bearer {KEY}" for _, _, auth in self.core.calls))
         self.assertEqual(self.core.metered, [("acct-first", 200)] * 2)
 
+    async def test_catalog_pages_and_changes_use_fresh_cursor_requests(self):
+        calls = []
+        cursor = "page+/="
+        item = {"video_id": VIDEO, "title": "Catalog video", "published_at": utc(START),
+                "url": f"https://www.youtube.com/watch?v={VIDEO}"}
+
+        async def page(request):
+            self.assertNotIn("If-None-Match", request.headers)
+            supplied = request.query.get("cursor")
+            calls.append(supplied)
+            if len(calls) == 1:
+                return web.json_response({"code": "LIST_REFRESH_PENDING"}, status=202, headers={"Retry-After": "12"})
+            if supplied == "stale":
+                return problem(409, "LIST_REVISION_CHANGED")
+            self.assertIn(supplied, (None, cursor))
+            return web.json_response({"channel_id": CHANNEL, "items": [item],
+                                      "next_cursor": cursor if supplied is None else None,
+                                      "change_cursor": "changes-start", "history_status": "ready"})
+
+        async def changes(request):
+            if request.query["cursor"] == "expired":
+                return problem(410, "CATALOG_CURSOR_EXPIRED")
+            self.assertEqual(request.query["cursor"], "changes-start")
+            return web.json_response({"channel_id": CHANNEL, "items": [{
+                "sequence": "9007199254740993", "video_id": VIDEO, "operation": "upsert", "reason": "changed",
+                "item": item,
+            }], "next_cursor": "changes-next", "has_more": False, "refresh_required": True})
+
+        self.core.overrides[("GET", f"/v1/channels/{CHANNEL}/videos/page")] = page
+        self.core.overrides[("GET", f"/v1/channels/{CHANNEL}/video-changes")] = changes
+        async with self.client() as client:
+            waiting = await client.get_video_page(CHANNEL)
+            self.assertIsInstance(waiting, RefreshPending)
+            self.assertEqual(waiting.retry_at.timestamp(), START + 12)
+            first = await client.get_video_page(CHANNEL)
+            self.assertEqual(first.next_cursor, cursor)
+            self.assertIsNone((await client.get_video_page(CHANNEL, first.next_cursor)).next_cursor)
+            updates = await client.get_video_changes(CHANNEL, first.change_cursor)
+            self.assertTrue(updates.refresh_required)
+            self.assertEqual(updates.items[0].sequence, "9007199254740993")
+            self.assertEqual(updates.items[0].item, first.items[0])
+            with self.assertRaises(UtuNotiError) as stale:
+                await client.get_video_page(CHANNEL, "stale")
+            self.assertEqual(stale.exception.status, 409)
+            self.assertEqual(stale.exception.code, "LIST_REVISION_CHANGED")
+            with self.assertRaises(UtuNotiError) as expired:
+                await client.get_video_changes(CHANNEL, "expired")
+            self.assertEqual(expired.exception.status, 410)
+            self.assertEqual(expired.exception.code, "CATALOG_CURSOR_EXPIRED")
+        self.assertEqual(calls, [None, None, cursor, "stale"])
+
     async def test_sdk_account_quota_is_typed_fresh_and_only_reads_usage(self):
         quota = dict(QUOTA)
 

@@ -1,6 +1,6 @@
 # utu-noti Go SDK
 
-Use Go 1.22 or later to look up your account, video list quota, channels, and subscriptions, and receive notifications over WebSocket. The module path is `github.com/utu-noti/utunoti-sdk/go`. Run `go test ./...` from this directory. Install the public module with `go get github.com/utu-noti/utunoti-sdk/go@v0.2.0`.
+Use Go 1.22 or later to look up your account, video list quota, channels, and subscriptions, and receive notifications over WebSocket. The module path is `github.com/utu-noti/utunoti-sdk/go`. Run `go test ./...` from this directory. Install the public module with `go get github.com/utu-noti/utunoti-sdk/go@v0.3.0`.
 
 ## Connecting
 
@@ -42,6 +42,12 @@ fmt.Println(len(list.Items))
 - Video cache entries are scoped by environment, account, and channel. Use cached data until soft expiry, revalidate with an `ETag` after soft expiry, and remove the body at hard expiry. Concurrent video list calls on the same client share in-flight work. Canceling one call leaves other callers waiting for the same result.
 - `Watch(ctx, handler)` delivers video events in order. After the handler succeeds, the SDK saves the cursor and event ID and sends an ACK. Use the event ID to deduplicate external side effects. List changes mark cached results for revalidation. If the replay window expires, the SDK uses the subscription list to rebuild the video lists. A cache directory permits one consumer per notification stream.
 - Use `errors.As` to recognize `*utunoti.Error` and `*utunoti.RefreshPending`. Use `errors.Is` with standard context errors to detect cancellation and deadlines.
+
+## Paged video catalogs
+
+Start with `client.GetVideoPage(ctx, channelID, "")`. Each page contains up to 50 available videos. Save the first page's `ChangeCursor` and pass each `NextCursor` to `GetVideoPage(ctx, channelID, cursor)` until it is absent.
+
+Then use `client.GetVideoChanges(ctx, channelID, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `RefreshPending.RetryAt`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
 
 ## Event selection and recovery
 

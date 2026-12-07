@@ -28,7 +28,7 @@ pub use crate::error::{Error, Result};
 pub use crate::events::{EventPage, EventRecoveryGap, PullEventsOptions, WatchOptions};
 pub use crate::models::{
     AccountQuota, Channel, Event, EventKind, Identity, RefreshPending, Subscription, Video,
-    VideoList, Videos,
+    VideoChange, VideoChangeOperation, VideoChanges, VideoList, VideoPage, VideoPageResult, Videos,
 };
 pub use crate::watch::WatchStatus;
 

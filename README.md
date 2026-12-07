@@ -1,25 +1,39 @@
 # utu-noti SDK
 
-Use the utu-noti SDK to receive notifications for new YouTube videos, retrieve recent videos, manage channel subscriptions, and check your quota. Create an API key on the [utu-noti account page](https://utu-noti.com/dashboard/keys). Set `UTUNOTI_BASE_URL=https://utu-noti.com` and `UTUNOTI_API_KEY` in your application environment.
+Use the utu-noti SDK to receive notifications for new YouTube videos, retrieve recent videos and catalog changes, manage channel subscriptions, and check your quota. Create an API key on the [utu-noti account page](https://utu-noti.com/dashboard/keys). Set `UTUNOTI_BASE_URL=https://utu-noti.com` and `UTUNOTI_API_KEY` in your application environment.
 
 ## Download and install
 
-[GitHub Releases v0.2.0](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.2.0) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/SHA256SUMS) to verify them.
+[GitHub Releases v0.3.0](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.0) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/SHA256SUMS) to verify them.
 
 | Language | Download | Installation and examples |
 | --- | --- | --- |
-| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/utunoti-0.2.0-py3-none-any.whl) | [Python package and CLI](python/README.md) |
-| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/utunoti-0.2.0.tgz) | [Node.js package](typescript/README.md) |
-| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/utunoti-go-0.2.0.zip) | [Go module and go get](go/README.md) |
-| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/utunoti-rust-0.2.0.zip) | [Cargo path dependency](rust/README.md) |
-| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/utunoti-php-0.2.0.zip) | [Composer package](php/README.md) |
-| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.2.0/utunoti-java-0.2.0.zip) | [Maven package](java/README.md) |
+| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-0.3.0-py3-none-any.whl) | [Python package and CLI](python/README.md) |
+| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-0.3.0.tgz) | [Node.js package](typescript/README.md) |
+| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-go-0.3.0.zip) | [Go module and go get](go/README.md) |
+| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-rust-0.3.0.zip) | [Cargo path dependency](rust/README.md) |
+| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-php-0.3.0.zip) | [Composer package](php/README.md) |
+| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.0/utunoti-java-0.3.0.zip) | [Maven package](java/README.md) |
 
-Clone the public repository to work with the source. Use the `v0.2.0` tag to pin this version.
+Clone the public repository at the `v0.3.0` tag to work with this version of the source.
 
 ```sh
-git clone https://github.com/utu-noti/utunoti-sdk.git
+git clone --branch v0.3.0 https://github.com/utu-noti/utunoti-sdk.git
 ```
+
+## Video catalog and changes
+
+Cloud SDK v0.3.0 adds video catalog pages and changes in all six languages. These methods require a compatible utu-noti service. Each page returns up to 50 entries.
+
+| Language | Video pages | Catalog changes |
+| --- | --- | --- |
+| [Python](python/README.md) and [Rust](rust/README.md) | `get_video_page` | `get_video_changes` |
+| [JavaScript / TypeScript](typescript/README.md), [PHP](php/README.md), and [Java](java/README.md) | `getVideoPage` | `getVideoChanges` |
+| [Go](go/README.md) | `GetVideoPage` | `GetVideoChanges` |
+
+1. Request the first page without a cursor. Save its `change_cursor` and use each `next_cursor` to read the remaining pages. If a page is being prepared, wait until the supplied retry time and retry that page.
+2. Once the catalog is loaded, read changes from the original `change_cursor`. Apply each `upsert` or `remove` in order, then save the returned `next_cursor`. Continue while `has_more` is true.
+3. If `refresh_required` is true, request a video page to trigger a refresh. Start again from the first page if the service reports a changed list revision or an expired catalog cursor.
 
 ## Event selection and recovery
 
@@ -36,7 +50,7 @@ Each SDK can read up to seven days of valid events for its consumer. The first p
 
 ## Caching and quota
 
-The SDK serves valid cached lists locally and limits how often it sends requests to the service. Checking your remaining quota does not consume video list quota. When a notification connection drops, the listener can reconnect and replay events still within the retention window.
+The recent-video methods can serve valid lists from the local cache. Catalog pages and changes query the service directly. The SDK limits how often it sends requests to the service. Checking your remaining quota does not consume video list quota. When a notification connection drops, the listener can reconnect and replay events still within the retention window.
 
 ## Test the SDK
 

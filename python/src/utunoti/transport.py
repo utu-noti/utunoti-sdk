@@ -202,12 +202,14 @@ class Transport:
 
     async def request(
         self, method: str, path: str, *, timeout: float,
-        payload: dict | None = None, etag: str | None = None,
+        payload: dict | None = None, etag: str | None = None, query: dict[str, str] | None = None,
     ) -> Response:
         headers = self.headers()
         if etag is not None:
             headers["If-None-Match"] = etag
         url = self.url(path)
+        if query is not None:
+            url = url.with_query(query)
         try:
             async with asyncio.timeout(timeout):
                 await self._pace()

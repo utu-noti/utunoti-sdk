@@ -56,6 +56,33 @@ class VideoList:
 
 
 @dataclass(frozen=True)
+class VideoPage:
+    channel_id: str
+    items: tuple[Video, ...]
+    next_cursor: str | None
+    change_cursor: str
+    history_status: str
+
+
+@dataclass(frozen=True)
+class VideoChange:
+    sequence: str
+    video_id: str
+    operation: Literal["upsert", "remove"]
+    reason: str
+    item: Video | None
+
+
+@dataclass(frozen=True)
+class VideoChanges:
+    channel_id: str
+    items: tuple[VideoChange, ...]
+    next_cursor: str
+    has_more: bool
+    refresh_required: bool
+
+
+@dataclass(frozen=True)
 class RefreshPending:
     retry_at: datetime
     code: Literal["LIST_REFRESH_PENDING"] = "LIST_REFRESH_PENDING"
@@ -163,15 +190,49 @@ def subscription(body: dict) -> Subscription:
 def videos(body: dict, channel_id: str) -> VideoList:
     if field(body, "channel_id") != channel_id:
         raise ValueError("channel_id")
-    return VideoList(channel_id, tuple(
-        Video(
-            field(video, "video_id"),
-            field(video, "title", empty=True),
-            utc_time(video.get("published_at")),
-            field(video, "url"),
-        )
-        for video in items(body)
-    ))
+    return VideoList(channel_id, tuple(map(video_item, items(body))))
+
+
+def video_item(body: dict) -> Video:
+    return Video(
+        field(body, "video_id"),
+        field(body, "title", empty=True),
+        utc_time(body.get("published_at")),
+        field(body, "url"),
+    )
+
+
+def video_page(body: dict, channel_id: str) -> VideoPage:
+    result = videos(body, channel_id)
+    cursor = body.get("next_cursor")
+    if (len(result.items) > 50 or "next_cursor" not in body
+        or (cursor is not None and (not isinstance(cursor, str) or not cursor))):
+        raise ValueError("video page")
+    return VideoPage(
+        channel_id, result.items, cursor, field(body, "change_cursor"), field(body, "history_status"),
+    )
+
+
+def video_changes(body: dict, channel_id: str) -> VideoChanges:
+    raw_items = items(body)
+    if (field(body, "channel_id") != channel_id or len(raw_items) > 50
+        or type(body.get("has_more")) is not bool or type(body.get("refresh_required")) is not bool):
+        raise ValueError("video changes")
+    changes = []
+    for raw in raw_items:
+        sequence = field(raw, "sequence")
+        if event_sequence(sequence) == 0:
+            raise ValueError("video sequence")
+        video_id = field(raw, "video_id")
+        operation = field(raw, "operation")
+        if operation not in ("upsert", "remove") or "item" not in raw:
+            raise ValueError("video change")
+        item = video_item(object_value(raw["item"])) if operation == "upsert" else None
+        if (item is not None and item.video_id != video_id) or (item is None and raw["item"] is not None):
+            raise ValueError("video change item")
+        changes.append(VideoChange(sequence, video_id, operation, field(raw, "reason"), item))
+    return VideoChanges(channel_id, tuple(changes), field(body, "next_cursor"),
+                        body["has_more"], body["refresh_required"])
 
 
 def valid_channel(channel_id: str) -> bool:

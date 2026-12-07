@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,7 +44,7 @@ func (c *Client) request(ctx context.Context, gate *gate, list, background bool,
 		body = bytes.NewReader(raw)
 	}
 	target := c.base
-	target.Path = path
+	target.Path, target.RawQuery, _ = strings.Cut(path, "?")
 	req, err := http.NewRequestWithContext(ctx, method, target.String(), body)
 	if err != nil {
 		return response{}, sdkError("INVALID_CONFIG")

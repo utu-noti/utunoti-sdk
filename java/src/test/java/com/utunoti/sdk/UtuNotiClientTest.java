@@ -127,6 +127,60 @@ class UtuNotiClientTest {
         }
     }
 
+    @Test void readsCatalogPagesAndChangesWithTypedPendingAndExpiry() throws Exception {
+        try (var server = new Server(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String query = exchange.getRequestURI().getQuery();
+            if (path.endsWith("/videos/page")) {
+                assertNull(exchange.getRequestHeaders().getFirst("If-None-Match"));
+                if ("cursor=pending".equals(query)) {
+                    exchange.getResponseHeaders().set("Retry-After", "12");
+                    respond(exchange, 202, Map.of("code", "LIST_REFRESH_PENDING"));
+                } else if ("cursor=stale".equals(query)) {
+                    respond(exchange, 409, Map.of("code", "LIST_REVISION_CHANGED"));
+                } else {
+                    assertTrue(query == null || "cursor=page+/=".equals(query));
+                    var page = Wire.JSON.createObjectNode().put("channel_id", CHANNEL)
+                            .put("history_status", "ready").put("change_cursor", "changes-start");
+                    page.putArray("items");
+                    if (query == null) page.put("next_cursor", "page+/=");
+                    else page.putNull("next_cursor");
+                    respond(exchange, 200, page);
+                }
+            } else if (path.endsWith("/video-changes")) {
+                if ("cursor=expired".equals(query)) {
+                    respond(exchange, 410, Map.of("code", "CATALOG_CURSOR_EXPIRED"));
+                } else {
+                    assertEquals("cursor=changes-start", query);
+                    var body = Wire.JSON.createObjectNode().put("channel_id", CHANNEL)
+                            .put("next_cursor", "changes-next").put("has_more", false).put("refresh_required", true);
+                    body.putArray("items").addObject().put("sequence", "9007199254740993")
+                            .put("video_id", "00000000001").put("operation", "remove").put("reason", "unavailable")
+                            .putNull("item");
+                    respond(exchange, 200, body);
+                }
+            } else {
+                respond(exchange, 404, Map.of("code", "CHANNEL_NOT_FOUND"));
+            }
+        }); var client = client(server, "fixture-catalog-key", 100)) {
+            var first = client.getVideoPage(CHANNEL);
+            assertEquals("page+/=", first.nextCursor());
+            assertNull(client.getVideoPage(CHANNEL, first.nextCursor()).nextCursor());
+            var changes = client.getVideoChanges(CHANNEL, first.changeCursor());
+            assertTrue(changes.refreshRequired());
+            assertEquals(Models.VideoChangeOperation.REMOVE, changes.items().get(0).operation());
+            assertEquals("9007199254740993", changes.items().get(0).sequence());
+            assertTrue(assertThrows(UtuNotiException.RefreshPending.class,
+                    () -> client.getVideoPage(CHANNEL, "pending")).retryAt().isAfter(Instant.now().plusSeconds(10)));
+            var stale = assertThrows(UtuNotiException.class, () -> client.getVideoPage(CHANNEL, "stale"));
+            assertEquals(409, stale.status());
+            assertEquals("LIST_REVISION_CHANGED", stale.code());
+            var expired = assertThrows(UtuNotiException.class, () -> client.getVideoChanges(CHANNEL, "expired"));
+            assertEquals(410, expired.status());
+            assertEquals("CATALOG_CURSOR_EXPIRED", expired.code());
+        }
+    }
+
     @Test void exposesPendingAndSharedListRetryInsideCallerBudget() throws Exception {
         var calls = new AtomicInteger();
         Instant retry = Instant.now().plusSeconds(30);

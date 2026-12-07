@@ -118,10 +118,51 @@ final class Wire {
         if (!channel.equals(text(root, "channel_id", false, status))) throw protocol(status);
         List<Video> videos = new ArrayList<>();
         for (JsonNode item : items(root, status)) {
-            videos.add(new Video(text(item, "video_id", false, status), text(item, "title", true, status),
-                    time(item, "published_at", status), text(item, "url", false, status)));
+            videos.add(video(item, status));
         }
         return new VideoList(channel, videos);
+    }
+
+    static Video video(JsonNode item, int status) throws UtuNotiException {
+        return new Video(text(item, "video_id", false, status), text(item, "title", true, status),
+                time(item, "published_at", status), text(item, "url", false, status));
+    }
+
+    static VideoPage videoPage(JsonNode root, String channel, int status) throws UtuNotiException {
+        var page = videos(root, channel, status);
+        if (page.items().size() > 50) throw protocol(status);
+        String cursor = root.path("next_cursor").isNull() ? null : text(root, "next_cursor", false, status);
+        return new VideoPage(channel, page.items(), cursor, text(root, "change_cursor", false, status),
+                text(root, "history_status", false, status));
+    }
+
+    static VideoChanges videoChanges(JsonNode root, String channel, int status) throws UtuNotiException {
+        if (!channel.equals(text(root, "channel_id", false, status))) throw protocol(status);
+        var hasMore = root.path("has_more");
+        var refreshRequired = root.path("refresh_required");
+        if (!hasMore.isBoolean() || !refreshRequired.isBoolean()) throw protocol(status);
+        List<VideoChange> changes = new ArrayList<>();
+        for (JsonNode change : items(root, status)) {
+            if (changes.size() == 50 || sequence(change, "sequence", status) == 0) throw protocol(status);
+            String id = text(change, "video_id", false, status);
+            var operation = switch (text(change, "operation", false, status)) {
+                case "upsert" -> VideoChangeOperation.UPSERT;
+                case "remove" -> VideoChangeOperation.REMOVE;
+                default -> throw protocol(status);
+            };
+            var data = change.path("item");
+            Video item = null;
+            if (operation == VideoChangeOperation.UPSERT) {
+                item = video(data, status);
+                if (!id.equals(item.videoId())) throw protocol(status);
+            } else if (!data.isNull()) {
+                throw protocol(status);
+            }
+            changes.add(new VideoChange(text(change, "sequence", false, status), id, operation,
+                    text(change, "reason", false, status), item));
+        }
+        return new VideoChanges(channel, changes, text(root, "next_cursor", false, status),
+                hasMore.booleanValue(), refreshRequired.booleanValue());
     }
 
     static Event event(JsonNode root) throws UtuNotiException {

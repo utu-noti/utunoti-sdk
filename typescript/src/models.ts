@@ -35,6 +35,28 @@ export interface VideoList {
   readonly items: readonly Video[];
 }
 
+export interface VideoPage extends VideoList {
+  readonly next_cursor: string | null;
+  readonly change_cursor: string;
+  readonly history_status: string;
+}
+
+export interface VideoChange {
+  readonly sequence: string;
+  readonly video_id: string;
+  readonly operation: "upsert" | "remove";
+  readonly reason: string;
+  readonly item: Video | null;
+}
+
+export interface VideoChanges {
+  readonly channel_id: string;
+  readonly items: readonly VideoChange[];
+  readonly next_cursor: string;
+  readonly has_more: boolean;
+  readonly refresh_required: boolean;
+}
+
 export interface RefreshPending {
   readonly code: "LIST_REFRESH_PENDING";
   readonly retry_at: string;
@@ -156,15 +178,45 @@ export function quota(body: JsonObject): AccountQuota {
 
 export function videos(body: JsonObject, channelId: string): VideoList {
   if (field(body, "channel_id") !== channelId) throw new TypeError("channel_id");
+  return { channel_id: channelId, items: items(body).map(videoItem) };
+}
+
+function videoItem(body: JsonObject): Video {
   return {
-    channel_id: channelId,
-    items: items(body).map((video) => ({
-      video_id: field(video, "video_id"),
-      title: field(video, "title", true),
-      published_at: utcField(video, "published_at"),
-      url: field(video, "url"),
-    })),
+    video_id: field(body, "video_id"),
+    title: field(body, "title", true),
+    published_at: utcField(body, "published_at"),
+    url: field(body, "url"),
   };
+}
+
+export function videoPage(body: JsonObject, channelId: string): VideoPage {
+  const list = videos(body, channelId);
+  const { next_cursor } = body;
+  if (list.items.length > 50 || (next_cursor !== null && (typeof next_cursor !== "string" || !next_cursor))) {
+    throw new TypeError("video page");
+  }
+  return { ...list, next_cursor, change_cursor: field(body, "change_cursor"), history_status: field(body, "history_status") };
+}
+
+export function videoChanges(body: JsonObject, channelId: string): VideoChanges {
+  const { has_more, refresh_required } = body;
+  const raw = items(body);
+  if (field(body, "channel_id") !== channelId || raw.length > 50 ||
+      typeof has_more !== "boolean" || typeof refresh_required !== "boolean") {
+    throw new TypeError("video changes");
+  }
+  const changes: VideoChange[] = raw.map((change) => {
+    const sequence = field(change, "sequence");
+    if (eventSequence(sequence) === 0n) throw new TypeError("video sequence");
+    const video_id = field(change, "video_id");
+    const { operation } = change;
+    if (operation !== "upsert" && operation !== "remove") throw new TypeError("video operation");
+    const item = operation === "upsert" ? videoItem(object(change.item)) : null;
+    if (item === null ? change.item !== null : item.video_id !== video_id) throw new TypeError("video change item");
+    return { sequence, video_id, operation, reason: field(change, "reason"), item };
+  });
+  return { channel_id: channelId, items: changes, next_cursor: field(body, "next_cursor"), has_more, refresh_required };
 }
 
 export function event(body: JsonObject): NotificationEvent {

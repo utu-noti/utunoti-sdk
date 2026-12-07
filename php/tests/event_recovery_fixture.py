@@ -62,6 +62,29 @@ class Fixture:
                     return web.Response(status=304, headers=headers)
                 headers["UtuNoti-Data-Expires-At"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
                 return web.json_response({"channel_id": CHANNEL, "items": []}, headers=headers)
+            if route == ("GET", f"/v1/channels/{CHANNEL}/videos/page"):
+                assert "If-None-Match" not in request.headers
+                cursor = request.query.get("cursor")
+                if cursor == "pending":
+                    return web.json_response({"code": "LIST_REFRESH_PENDING"}, status=202,
+                                             headers={"Retry-After": "12"})
+                if cursor == "stale":
+                    return web.json_response({"code": "LIST_REVISION_CHANGED"}, status=409)
+                assert cursor in (None, "page+/=")
+                return web.json_response({
+                    "channel_id": CHANNEL, "items": [], "history_status": "ready",
+                    "next_cursor": "page+/=" if cursor is None else None, "change_cursor": "changes-start",
+                })
+            if route == ("GET", f"/v1/channels/{CHANNEL}/video-changes"):
+                if request.query.get("cursor") == "expired":
+                    return web.json_response({"code": "CATALOG_CURSOR_EXPIRED"}, status=410)
+                assert request.query.get("cursor") == "changes-start"
+                return web.json_response({
+                    "channel_id": CHANNEL, "items": [{
+                        "sequence": "9007199254740993", "video_id": "00000000001", "operation": "remove",
+                        "reason": "unavailable", "item": None,
+                    }], "next_cursor": "changes-next", "has_more": False, "refresh_required": True,
+                })
             if route == ("PUT", "/v1/events/consumer"):
                 body = await request.json()
                 if body["consumer_id"] == "pull-test":
@@ -160,7 +183,7 @@ class Fixture:
             assert await ws.receive_json(timeout=7) == {"type": "ack", "cursor": cursor}
 
 
-async def check(directory, command, named_watch):
+async def check(directory, command, named_watch, catalog):
     fixture = Fixture()
     runner = web.AppRunner(fixture.app)
     await runner.setup()
@@ -196,6 +219,11 @@ async def check(directory, command, named_watch):
                 lines = stdout.decode().splitlines()
                 return next((json.loads(line) for line in lines if line.startswith("{")), None)
 
+            if catalog:
+                assert await run("catalog-fixture") == {"catalog": True}
+                assert not fixture.errors, fixture.errors
+                print("PASS catalog pages, changes, pending, and cursor expiry")
+                return
             await run("watch-fixture", UTUNOTI_NAMED_WATCH="1" if named_watch else "0")
             first = await run("pull")
             assert first == {"event_ids": ["first"], "next_cursor": "page-1", "has_more": True, "gap": None}, first
@@ -227,10 +255,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--named-watch", action="store_true", help="Verify PHP's named unfiltered watch")
+    parser.add_argument("--catalog", action="store_true", help="Verify the PHP catalog client")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.command[:1] == ["--"]:
         args.command.pop(0)
     if not args.command:
         parser.error("provide a fixture client command after --")
-    asyncio.run(check(args.cwd, args.command, args.named_watch))
+    asyncio.run(check(args.cwd, args.command, args.named_watch, args.catalog))

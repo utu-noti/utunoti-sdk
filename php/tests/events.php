@@ -76,6 +76,40 @@ try {
     $typeNames = optionalEnv('UTUNOTI_EVENT_TYPES');
     $types = $typeNames === null ? null : ($typeNames === '' ? [] : explode(',', $typeNames));
     switch ($argv[1] ?? '') {
+        case 'catalog-fixture':
+            $client = recoveryClient();
+            $channel = 'UC0000000000000000000001';
+            $first = $client->getVideoPage($channel);
+            if ($first['next_cursor'] !== 'page+/='
+                || $client->getVideoPage($channel, $first['next_cursor'])['next_cursor'] !== null) {
+                throw new LogicException('Unexpected catalog page');
+            }
+            $changes = $client->getVideoChanges($channel, $first['change_cursor']);
+            if (!$changes['refresh_required'] || $changes['items'][0]['sequence'] !== '9007199254740993'
+                || $changes['items'][0]['operation'] !== 'remove') {
+                throw new LogicException('Unexpected catalog changes');
+            }
+            $pending = $client->getVideoPage($channel, 'pending');
+            if ($pending['code'] !== 'LIST_REFRESH_PENDING' || strtotime($pending['retry_at']) <= time() + 10) {
+                throw new LogicException('Unexpected catalog retry');
+            }
+            foreach ([409 => 'stale', 410 => 'expired'] as $status => $cursor) {
+                try {
+                    if ($status === 409) {
+                        $client->getVideoPage($channel, $cursor);
+                    } else {
+                        $client->getVideoChanges($channel, $cursor);
+                    }
+                    throw new LogicException('Expected cursor error');
+                } catch (ApiError $failure) {
+                    $expected = $status === 409 ? 'LIST_REVISION_CHANGED' : 'CATALOG_CURSOR_EXPIRED';
+                    if ($failure->status !== $status || $failure->errorCode !== $expected) {
+                        throw $failure;
+                    }
+                }
+            }
+            echo '{"catalog":true}', PHP_EOL;
+            break;
         case 'watch-fixture':
             watchFixture();
             break;
@@ -103,7 +137,7 @@ try {
             echo '{"confirmed":true}', PHP_EOL;
             break;
         default:
-            throw new InvalidArgumentException('Expected pull, configure, ack or watch-fixture');
+            throw new InvalidArgumentException('Expected pull, configure, ack, watch-fixture or catalog-fixture');
     }
 } catch (ApiError $failure) {
     fwrite(STDERR, $failure->errorCode . PHP_EOL);

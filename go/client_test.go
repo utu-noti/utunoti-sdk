@@ -102,6 +102,81 @@ func TestPacingAcrossVerifiedClientsAndQueueCancellation(t *testing.T) {
 	}
 }
 
+func TestCatalogPagingUsesFreshRequestsAndPreservesErrors(t *testing.T) {
+	const cursor = "page+/="
+	item := Video{"00000000001", "Catalog fixture", time.Now().UTC(), "https://www.youtube.com/watch?v=00000000001"}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := r.URL.Query().Get("cursor")
+		switch r.URL.Path {
+		case "/v1/me":
+			testIdentity(w, r)
+		case "/v1/channels/" + testChannel + "/videos/page":
+			if r.Header.Get("If-None-Match") != "" {
+				t.Error("catalog request must not use the local list validator")
+			}
+			n := requests.Add(1)
+			if n == 1 {
+				w.Header().Set("Retry-After", "12")
+				jsonResponse(w, 202, map[string]string{"code": "LIST_REFRESH_PENDING"})
+			} else if token == "stale" {
+				jsonResponse(w, 409, map[string]string{"code": "LIST_REVISION_CHANGED"})
+			} else {
+				var next *string
+				if token == "" {
+					value := cursor
+					next = &value
+				} else if token != cursor {
+					t.Errorf("unexpected cursor %q", token)
+				}
+				jsonResponse(w, 200, VideoPage{testChannel, []Video{item}, next, "changes-start", "ready"})
+			}
+		case "/v1/channels/" + testChannel + "/video-changes":
+			if token == "expired" {
+				jsonResponse(w, 410, map[string]string{"code": "CATALOG_CURSOR_EXPIRED"})
+			} else {
+				if token != "changes-start" {
+					t.Errorf("unexpected change cursor %q", token)
+				}
+				jsonResponse(w, 200, VideoChanges{testChannel,
+					[]VideoChange{{"9007199254740993", item.VideoID, VideoUpsert, "changed", &item}},
+					"changes-next", false, true})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	client := testClient(t, srv.URL, "catalog-test-key", t.TempDir(), 100)
+	ctx := context.Background()
+	var pending *RefreshPending
+	if _, err := client.GetVideoPage(ctx, testChannel, ""); !errors.As(err, &pending) || time.Until(pending.RetryAt) < 10*time.Second {
+		t.Fatalf("pending result: %v", err)
+	}
+	first, err := client.GetVideoPage(ctx, testChannel, "")
+	if err != nil || first.NextCursor == nil || *first.NextCursor != cursor {
+		t.Fatalf("first page: %+v %v", first, err)
+	}
+	last, err := client.GetVideoPage(ctx, testChannel, *first.NextCursor)
+	if err != nil || last.NextCursor != nil {
+		t.Fatalf("last page: %+v %v", last, err)
+	}
+	changes, err := client.GetVideoChanges(ctx, testChannel, first.ChangeCursor)
+	if err != nil || !changes.RefreshRequired || len(changes.Items) != 1 || changes.Items[0].Sequence != "9007199254740993" {
+		t.Fatalf("changes: %+v %v", changes, err)
+	}
+	var problem *Error
+	if _, err := client.GetVideoPage(ctx, testChannel, "stale"); !errors.As(err, &problem) || problem.Status != 409 || problem.Code != "LIST_REVISION_CHANGED" {
+		t.Fatalf("stale cursor: %v", err)
+	}
+	if _, err := client.GetVideoChanges(ctx, testChannel, "expired"); !errors.As(err, &problem) || problem.Status != 410 || problem.Code != "CATALOG_CURSOR_EXPIRED" {
+		t.Fatalf("expired cursor: %v", err)
+	}
+	if requests.Load() != 4 {
+		t.Fatalf("page request count %d", requests.Load())
+	}
+}
+
 func TestVideosCacheDedupRevalidationAndAccountScope(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	var seconds atomic.Int64

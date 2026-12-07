@@ -9,12 +9,95 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::storage::{CacheEntry, CacheKey, Snapshot};
 use crate::transport::{Response, after, http_date, jitter, retry_delay, timestamp, wait};
-use crate::{Client, RefreshPending, Session, VideoList, Videos, revoked};
+use crate::{
+    Client, RefreshPending, Session, Video, VideoChangeOperation, VideoChanges, VideoList,
+    VideoPage, VideoPageResult, Videos, revoked,
+};
 
 const EXPIRES: &str = "utunoti-data-expires-at";
 const ATTEMPTS: u32 = 3;
 
 impl Client {
+    /// Read up to 50 available videos directly from the service.
+    pub async fn get_video_page(
+        &self,
+        channel_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<VideoPageResult> {
+        let path = self.catalog_path(channel_id, "/videos/page", cursor)?;
+        let response = self.call(Method::GET, &path, None, &[200, 202]).await?;
+        if response.status == 202 {
+            return Ok(VideoPageResult::Pending(
+                self.refresh_pending(&response, 0)?,
+            ));
+        }
+        let page: VideoPage = self.0.transport.decode(&response)?;
+        if page.channel_id != channel_id
+            || page.items.len() > 50
+            || page.items.iter().any(|video| !valid_video(video))
+            || page.next_cursor.as_ref().is_some_and(String::is_empty)
+            || page.change_cursor.is_empty()
+            || page.history_status.is_empty()
+        {
+            return Err(Error::protocol(response.status));
+        }
+        Ok(VideoPageResult::Ready(page))
+    }
+
+    /// Read catalog changes after a cursor returned by the service.
+    pub async fn get_video_changes(&self, channel_id: &str, cursor: &str) -> Result<VideoChanges> {
+        let path = self.catalog_path(channel_id, "/video-changes", Some(cursor))?;
+        let response = self.call(Method::GET, &path, None, &[200]).await?;
+        let changes: VideoChanges = self.0.transport.decode(&response)?;
+        if changes.channel_id != channel_id
+            || changes.next_cursor.is_empty()
+            || changes.items.len() > 50
+        {
+            return Err(Error::protocol(response.status));
+        }
+        for change in &changes.items {
+            if change.video_id.is_empty()
+                || change.reason.is_empty()
+                || !change
+                    .sequence
+                    .parse::<u64>()
+                    .is_ok_and(|seq| seq > 0 && seq.to_string() == change.sequence)
+                || !match change.operation {
+                    VideoChangeOperation::Upsert => change
+                        .item
+                        .as_ref()
+                        .is_some_and(|item| item.video_id == change.video_id && valid_video(item)),
+                    VideoChangeOperation::Remove => change.item.is_none(),
+                }
+            {
+                return Err(Error::protocol(response.status));
+            }
+        }
+        Ok(changes)
+    }
+
+    fn catalog_path(
+        &self,
+        channel_id: &str,
+        operation: &str,
+        cursor: Option<&str>,
+    ) -> Result<String> {
+        self.check_channel(channel_id)?;
+        let mut path = format!("/v1/channels/{channel_id}{operation}");
+        if let Some(cursor) = cursor {
+            if cursor.is_empty() || cursor.len() > 1024 || self.0.transport.contains_key(cursor) {
+                return Err(Error::new("INVALID_ARGUMENT"));
+            }
+            path.push('?');
+            path.push_str(
+                &url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("cursor", cursor)
+                    .finish(),
+            );
+        }
+        Ok(path)
+    }
+
     pub async fn get_videos(&self, channel_id: &str) -> Result<Videos> {
         self.check_channel(channel_id)?;
         let deadline = self.deadline();
@@ -104,20 +187,10 @@ impl Client {
                         continue;
                     }
                     202 => {
-                        let body = response
-                            .value()
-                            .filter(|value| self.0.transport.clean(value))
-                            .ok_or_else(|| Error::protocol(202))?;
-                        if body.get("code").and_then(serde_json::Value::as_str)
-                            != Some(RefreshPending::CODE)
+                        let pending = self.refresh_pending(&response, attempt)?;
+                        if attempt + 1 == ATTEMPTS
+                            || !wait(retry_delay(pending.retry_at), deadline).await
                         {
-                            return Err(Error::protocol(202));
-                        }
-                        let retry_at = response.retry_at(&body).unwrap_or_else(|| {
-                            Utc::now() + TimeDelta::from_std(jitter(attempt)).unwrap()
-                        });
-                        let pending = RefreshPending { retry_at };
-                        if attempt + 1 == ATTEMPTS || !wait(retry_delay(retry_at), deadline).await {
                             return Ok(Videos::Pending(pending));
                         }
                         last_pending = Some(pending);
@@ -166,6 +239,20 @@ impl Client {
             session.guard()?;
         }
         unreachable!()
+    }
+
+    fn refresh_pending(&self, response: &Response, attempt: u32) -> Result<RefreshPending> {
+        let body = response
+            .value()
+            .filter(|value| self.0.transport.clean(value))
+            .ok_or_else(|| Error::protocol(202))?;
+        if body.get("code").and_then(serde_json::Value::as_str) != Some(RefreshPending::CODE) {
+            return Err(Error::protocol(202));
+        }
+        let retry_at = response
+            .retry_at(&body)
+            .unwrap_or_else(|| Utc::now() + TimeDelta::from_std(jitter(attempt)).unwrap());
+        Ok(RefreshPending { retry_at })
     }
 
     async fn request_list(
@@ -337,11 +424,11 @@ fn check_list_gate(session: &Session) -> Result<()> {
 }
 
 fn valid_videos(videos: &VideoList, channel: &str) -> bool {
-    videos.channel_id == channel
-        && videos
-            .items
-            .iter()
-            .all(|video| !video.video_id.is_empty() && !video.url.is_empty())
+    videos.channel_id == channel && videos.items.iter().all(valid_video)
+}
+
+fn valid_video(video: &Video) -> bool {
+    !video.video_id.is_empty() && !video.url.is_empty()
 }
 
 fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {

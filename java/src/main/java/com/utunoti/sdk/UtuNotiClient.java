@@ -3,7 +3,9 @@ package com.utunoti.sdk;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -262,6 +264,40 @@ public final class UtuNotiClient implements AutoCloseable {
     public VideoList getVideos(String channel, Duration wait) throws UtuNotiException, InterruptedException {
         validate(channel);
         return videos(Budget.start(duration(wait)), channel, false);
+    }
+
+    /** Read up to 50 available videos directly from the service. */
+    public VideoPage getVideoPage(String channel) throws UtuNotiException, InterruptedException {
+        return getVideoPage(channel, null);
+    }
+
+    /** Continue a listing from a cursor returned by the service. */
+    public VideoPage getVideoPage(String channel, String cursor) throws UtuNotiException, InterruptedException {
+        validate(channel);
+        String path = "/v1/channels/" + channel + "/videos/page" + (cursor == null ? "" : catalogQuery(cursor));
+        var response = call(Budget.start(timeout), "GET", path, null, 200, 202);
+        if (response.status() == 202) {
+            var pending = rest.problem(response);
+            if (!pending.code().equals("LIST_REFRESH_PENDING")) throw Wire.protocol(202);
+            throw new UtuNotiException.RefreshPending(pending.retryAt() == null
+                    ? Instant.now().plusNanos(backoff(0)) : pending.retryAt());
+        }
+        return Wire.videoPage(body(response), channel, response.status());
+    }
+
+    /** Read catalog changes after a cursor returned by the service. */
+    public VideoChanges getVideoChanges(String channel, String cursor) throws UtuNotiException, InterruptedException {
+        validate(channel);
+        var response = call(Budget.start(timeout), "GET",
+                "/v1/channels/" + channel + "/video-changes" + catalogQuery(cursor), null, 200);
+        return Wire.videoChanges(body(response), channel, response.status());
+    }
+
+    private String catalogQuery(String cursor) throws UtuNotiException {
+        if (cursor == null || cursor.isEmpty() || cursor.length() > 1024 || Wire.hasKey(cursor, key)) {
+            throw new UtuNotiException("INVALID_ARGUMENT");
+        }
+        return "?cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8);
     }
 
     private void validate(String channel) throws UtuNotiException {

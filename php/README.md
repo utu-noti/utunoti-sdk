@@ -21,6 +21,12 @@ if (($videos['code'] ?? null) === 'LIST_REFRESH_PENDING') {
 - `watch($handler, $shouldStop)` is designed for long-running CLI workers. After the callback returns successfully, the SDK saves the event ID and cursor and sends an ACK. It reconnects from the saved cursor and rebuilds followed channels' video lists if the cursor expires. Keep callbacks short. Queue slow application work so the worker can continue processing heartbeats.
 - `ApiError` exposes `errorCode`, the HTTP `status`, and, where available, `retryAt` and the sign-up URL. Keep API keys out of program output. Connections use HTTPS or WSS. HTTP is allowed for loopback testing.
 
+## Paged video catalogs
+
+Start with `$client->getVideoPage($channelId)`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `getVideoPage($channelId, $cursor)` until it is absent.
+
+Then use `$client->getVideoChanges($channelId, $cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with the pending result's `retry_at`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
+
 ## Event selection and seven-day recovery
 
 The filtered watch and recovery methods are available in Cloud SDK v0.2.0 with a compatible utu-noti service.

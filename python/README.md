@@ -4,7 +4,7 @@ Requires Python 3.12 or later. Sign in to the utu-noti website with Google and c
 
 ## Installation and first query
 
-Download the wheel from the [utu-noti Cloud SDK v0.2.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.2.0), then run `python -m pip install ./utunoti-0.2.0-py3-none-any.whl`. To use the current source with a compatible local Core, run `python -m pip install .` from this directory. Use `python -m build` to build a wheel and source distribution.
+Download the wheel from the [utu-noti Cloud SDK v0.3.0 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.0), then run `python -m pip install ./utunoti-0.3.0-py3-none-any.whl`. To use the current source with a compatible local Core, run `python -m pip install .` from this directory. Use `python -m build` to build a wheel and source distribution.
 
 Set `UTUNOTI_API_KEY` and `UTUNOTI_BASE_URL`. Use an HTTPS origin such as `https://api.example.invalid`. For local testing, you can use a loopback HTTP origin such as `http://127.0.0.1:8787`. Set `UTUNOTI_REGISTRATION_URL` to specify a separate sign-in URL. By default, the SDK uses the URL returned by the service or `/login` on the configured API origin.
 
@@ -64,6 +64,12 @@ asyncio.run(main())
 - `UtuNotiError` exposes `code` and, where applicable, the HTTP `status`, `retry_at`, and `registration_url`. REST and WebSocket connections use the configured API origin and refuse redirects.
 
 Run `examples/query.py` and `examples/watch.py` directly. The loopback receiver in `examples/webhook.py` checks timestamps, verifies signatures against the raw body, and persists event IDs for deduplication. It reads the signing secret from `UTUNOTI_WEBHOOK_SECRET`.
+
+## Paged video catalogs
+
+Start with `await client.get_video_page(channel_id)`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `get_video_page(channel_id, cursor)` until it is absent.
+
+Then use `await client.get_video_changes(channel_id, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `RefreshPending.retry_at`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
 
 ## Event filtering and recovery
 

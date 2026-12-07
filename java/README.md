@@ -7,7 +7,7 @@ mvn verify
 mvn install
 ```
 
-Maven installs the local build using the version in `pom.xml`. The published v0.2.0 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.2.0`.
+Maven installs the local build using the version in `pom.xml`. The published v0.3.0 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.3.0`.
 
 ## Usage
 
@@ -35,6 +35,12 @@ try (var client = new UtuNotiClient()) {
 - Video cache entries are scoped by environment, account, and channel. At soft expiry, the SDK revalidates with an `ETag`. At hard expiry, it removes the cached body. Overlapping list requests on the same client share work. A file lock protects cache writes when JVMs share a cache directory.
 - `watch(event -> ...)` uses the notification stream associated with the API key's account. The SDK saves the event ID and cursor and sends an ACK after the callback succeeds. Use the event ID to deduplicate external side effects. List changes mark cached data for revalidation. If the replay window expires, the SDK rebuilds the followed channels' recent video lists before processing subsequent events. Interrupt the thread running `watch` to stop receiving events.
 - `UtuNotiException` preserves the error code, available HTTP status, and applicable retry time. If the service is still refreshing videos, the SDK provides a `RefreshPending` exception.
+
+## Paged video catalogs
+
+Start with `client.getVideoPage(channelId)`. Each page contains up to 50 available videos. Save the first page's `changeCursor()` and pass each `nextCursor()` to `getVideoPage(channelId, cursor)` until it is absent.
+
+Then use `client.getVideoChanges(channelId, cursor)` starting with the saved change cursor. Apply each `upsert` or `remove` before saving the new cursor. These calls read directly from the service. A refresh in progress reports HTTP 202 with `UtuNotiException.RefreshPending.retryAt()`. Start a new listing if the server responds with HTTP 409 or 410, or sets the change page's refresh-required flag.
 
 ## Event selection and seven-day recovery
 

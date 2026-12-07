@@ -4,7 +4,6 @@ export { UtuNotiError } from "./errors.js";
 export type { UtuNotiErrorDetails } from "./errors.js";
 export type {
   AccountQuota, Channel, EventPage, EventType, Identity, ListChangedEvent, NotificationEvent, RecoveryGap, RefreshPending,
-  Subscription, Video, VideoEvent,
-  VideoList,
+  Subscription, Video, VideoChange, VideoChanges, VideoEvent, VideoList, VideoPage,
 } from "./models.js";
 export type { NotificationHandler } from "./watch.js";

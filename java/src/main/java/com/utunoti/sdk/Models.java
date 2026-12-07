@@ -17,6 +17,21 @@ public final class Models {
             items = List.copyOf(items);
         }
     }
+    public record VideoPage(String channelId, List<Video> items, String nextCursor,
+                            String changeCursor, String historyStatus) {
+        public VideoPage {
+            items = List.copyOf(items);
+        }
+    }
+    public enum VideoChangeOperation { UPSERT, REMOVE }
+    public record VideoChange(String sequence, String videoId, VideoChangeOperation operation,
+                              String reason, Video item) {}
+    public record VideoChanges(String channelId, List<VideoChange> items, String nextCursor,
+                               boolean hasMore, boolean refreshRequired) {
+        public VideoChanges {
+            items = List.copyOf(items);
+        }
+    }
     public enum EventType {
         VIDEO_PUBLISHED("video.published"),
         VIDEO_UPDATED("video.updated");
