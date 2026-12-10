@@ -245,3 +245,71 @@ test("shares the list quota retry threshold across verified clients", async (t) 
   assert.equal(requests, 1);
   assert.deepEqual(await second.getAccountQuota(), quota);
 });
+
+test("revalidates private subscription snapshots and isolates credentials", async (t) => {
+  const validators = [];
+  let etag = '"followed-v1"';
+  let title = "Initial channel";
+  let revoked = false;
+  const service = await fixture(t, (req, res) => {
+    if (req.url !== "/v1/subscriptions") return false;
+    if (revoked) return send(res, 401, { code: "INVALID_API_KEY" });
+    const validator = req.headers["if-none-match"];
+    validators.push(validator);
+    if (validators.length === 1 || etag && validator === etag) return send(res, 304, undefined, { etag });
+    send(res, 200, { items: [{ ...subscription, title }] }, etag ? { etag } : {});
+  });
+  const client = service.client();
+  const first = await client.listSubscriptions();
+  assert.deepEqual(await client.listSubscriptions(), first);
+  etag = '"followed-v2"';
+  title = "Changed elsewhere";
+  assert.equal((await client.listSubscriptions())[0].title, title);
+  assert.equal((await service.client({ apiKey: "rotated-key-local" }).listSubscriptions())[0].title, title);
+  etag = undefined;
+  await client.listSubscriptions();
+  await client.listSubscriptions();
+  revoked = true;
+  await assert.rejects(client.listSubscriptions(), { code: "INVALID_API_KEY", status: 401 });
+  assert.deepEqual(validators, [undefined, undefined, '"followed-v1"', '"followed-v1"', undefined, '"followed-v2"', undefined]);
+});
+
+test("shares account-minute cooldown across keys and keeps video quota separate", async (t) => {
+  const retry_at = new Date(Date.now() + 55_000).toISOString();
+  let scoped = false;
+  let writes = 0;
+  const service = await fixture(t, (req, res) => {
+    const other = req.headers.authorization === "Bearer other-account-key";
+    if (req.url === "/v1/me" && other) return send(res, 200, { ...identity, account_id: "other" });
+    if (req.url.endsWith("/videos")) return send(res, 403, { code: "LIST_RATE_LIMIT", retry_at });
+    if (req.url === "/v1/subscriptions" && req.method === "POST") writes++;
+    if (req.url === "/v1/subscriptions" && scoped && !other) {
+      return send(res, 403, { code: "LIST_RATE_LIMIT", retry_at, rate_limit_scope: "account_minute" });
+    }
+    return false;
+  });
+  const first = service.client();
+  const rotated = service.client({ apiKey: "rotated-local-key" });
+  await assert.rejects(first.getVideos(channelId), { code: "LIST_RATE_LIMIT", retry_at, rate_limit_scope: undefined });
+  assert.deepEqual(await rotated.listSubscriptions(), [subscription]);
+  scoped = true;
+  const limit = { code: "LIST_RATE_LIMIT", status: 403, retry_at, rate_limit_scope: "account_minute" };
+  await assert.rejects(first.listSubscriptions(), limit);
+  await assert.rejects(rotated.subscribe(channelId), limit);
+  await Promise.all([first.close(), rotated.close()]);
+  await assert.rejects(service.client({ apiKey: "fresh-local-key" }).subscribe(channelId), limit);
+  assert.equal(writes, 0);
+  assert.deepEqual(await service.client({ apiKey: "other-account-key" }).listSubscriptions(), [subscription]);
+});
+
+test("sends only one unconditional fallback after an unusable subscription 304", async (t) => {
+  let calls = 0;
+  const service = await fixture(t, (req, res) => {
+    if (req.url !== "/v1/subscriptions") return false;
+    assert.equal(req.headers["if-none-match"], undefined);
+    if (++calls === 1) send(res, 304);
+    else send(res, 503, { code: "SERVICE_UNAVAILABLE" }, { "retry-after": "0" });
+  });
+  await assert.rejects(service.client().listSubscriptions(), { status: 503, code: "SERVICE_UNAVAILABLE" });
+  assert.equal(calls, 2);
+});

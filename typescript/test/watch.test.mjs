@@ -216,3 +216,106 @@ test("retains a list change received during a request even when the cache is at 
   assert.deepEqual(await client.getVideos(channelId), videoList);
   assert.equal(hits, 2);
 });
+
+test("resumes and ACKs notifications during an active REST cooldown", { timeout: 10_000 }, async (t) => {
+  const resumes = [];
+  const acks = [];
+  const events = [];
+  const retry_at = new Date(Date.now() + 55_000).toISOString();
+  const controller = new AbortController();
+  const done = new Error("watch test finished");
+  const service = await fixture(t, (req, res) => {
+    if (req.url !== "/v1/usage") return false;
+    send(res, 403, { code: "LIST_RATE_LIMIT", retry_at, rate_limit_scope: "account_minute" });
+  }, (ws) => {
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "resume") {
+        resumes.push(msg.cursor);
+        json(ws, { type: "ready", cursor: msg.cursor ?? "start" });
+        json(ws, frame("video.published", "event-1", "publish-1"));
+        if (resumes.length === 2) json(ws, frame("video.updated", "event-2", "update-2"));
+      } else {
+        acks.push(msg.cursor);
+        if (resumes.length === 1) ws.close(1001);
+        else if (msg.cursor === "event-2") controller.abort(done);
+      }
+    });
+  });
+  const client = service.client();
+  await assert.rejects(client.getAccountQuota(), { code: "LIST_RATE_LIMIT", rate_limit_scope: "account_minute" });
+  await assert.rejects(client.watch((event) => events.push(event.event_id), { signal: controller.signal }),
+    (error) => error === done);
+  assert.deepEqual(resumes, [null, "event-1"]);
+  assert.deepEqual(acks, ["event-1", "event-1", "event-2"]);
+  assert.deepEqual(events, ["publish-1", "update-2"]);
+  assert.ok(Date.now() < Date.parse(retry_at));
+});
+
+test("keeps the rebuild cursor and completed snapshots across a minute-rate retry", { timeout: 10_000 }, async (t) => {
+  t.mock.method(Math, "random", () => 0);
+  const second = "UC" + "B".repeat(22);
+  const resumes = [];
+  const acks = [];
+  const fetched = [];
+  let subscriptionCalls = 0;
+  let limitedUntil;
+  let rebuildingSocket;
+  const controller = new AbortController();
+  const done = new Error("watch test finished");
+  const service = await fixture(t, (req, res) => {
+    if (req.url === "/v1/subscriptions") {
+      subscriptionCalls++;
+      return send(res, 200, { items: [channelId, second].map((channel_id) =>
+        ({ channel_id, title: channel_id, subscribed_at: "2026-12-03T08:30:00Z" })) });
+    }
+    if (!req.url.endsWith("/videos")) return false;
+    const channel_id = req.url.split("/")[3];
+    fetched.push(channel_id);
+    if (channel_id === second) {
+      if (limitedUntil === undefined) {
+        return setTimeout(() => {
+          limitedUntil = Date.now() + 1000;
+          send(res, 403, { code: "LIST_RATE_LIMIT", rate_limit_scope: "account_minute",
+            retry_at: new Date(limitedUntil).toISOString() });
+          rebuildingSocket.ping("during-minute-wait");
+        }, 100);
+      }
+      assert.ok(Date.now() >= limitedUntil);
+    }
+    send(res, 200, { channel_id, items: [] }, cache(60));
+  }, (ws) => {
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "resume") {
+        resumes.push(msg.cursor);
+        if (resumes.length === 1) {
+          json(ws, { type: "resume_unavailable" });
+          return;
+        }
+        if (resumes.length === 2) {
+          rebuildingSocket = ws;
+          ws.once("pong", (payload) => {
+            assert.equal(payload.toString(), "during-minute-wait");
+            ws.close(1001);
+          });
+        } else assert.ok(Date.now() < limitedUntil);
+        json(ws, { type: "ready", cursor: "rebuild" });
+        json(ws, frame("video.published", "buffered", "publish"));
+        json(ws, frame("video.published", "duplicate", "publish"));
+      } else {
+        acks.push(msg.cursor);
+        if (msg.cursor === "duplicate") controller.abort(done);
+      }
+    });
+  });
+  const client = service.client();
+  const seen = [];
+  await assert.rejects(client.watch((event) => seen.push(event.event_id), { signal: controller.signal }),
+    (error) => error === done);
+  assert.deepEqual(resumes, [null, null, "rebuild"]);
+  assert.deepEqual(fetched, [channelId, second, second]);
+  assert.equal(subscriptionCalls, 1);
+  assert.deepEqual(acks, ["buffered", "duplicate"]);
+  assert.deepEqual(seen, ["publish"]);
+});

@@ -31,7 +31,7 @@ func (c *Client) headers() http.Header {
 	return headers
 }
 
-func (c *Client) request(ctx context.Context, gate *gate, list, background bool, method, path string, data any, etag string) (response, error) {
+func (c *Client) request(ctx context.Context, gate *gate, scope requestScope, background bool, method, path string, data any, etag string) (response, error) {
 	if c.base.Host == "" {
 		return response{}, sdkError("API_BASE_REQUIRED")
 	}
@@ -57,7 +57,7 @@ func (c *Client) request(ctx context.Context, gate *gate, list, background bool,
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	release, err := gate.wait(ctx, c.interval, list, background)
+	release, err := gate.wait(ctx, c.interval, scope, background)
 	if err != nil {
 		return response{}, err
 	}
@@ -82,9 +82,15 @@ func (c *Client) request(ctx context.Context, gate *gate, list, background bool,
 		raw = nil
 	}
 	result := response{resp.StatusCode, resp.Header, raw, sent, c.clock()}
-	if resp.StatusCode == 429 || resp.StatusCode == 503 {
+	switch resp.StatusCode {
+	case 429, 503:
 		if retry := c.problem(result).RetryAt; !retry.IsZero() {
-			gate.deferUntil(time.Now().Add(retry.Sub(c.clock())), time.Time{})
+			gate.deferUntil(transportOnly, time.Now().Add(retry.Sub(c.clock())), time.Time{})
+		}
+	case 403:
+		problem := c.problem(result)
+		if scope != transportOnly && problem.RateLimitScope == accountMinuteScope && !problem.RetryAt.IsZero() {
+			gate.deferUntil(accountRequest, time.Now().Add(problem.RetryAt.Sub(c.clock())), problem.RetryAt)
 		}
 	}
 	return result, nil
@@ -121,6 +127,7 @@ func (c *Client) problem(resp response) *Error {
 	var p struct {
 		Code            string `json:"code"`
 		RetryAt         string `json:"retry_at"`
+		RateLimitScope  string `json:"rate_limit_scope"`
 		RegistrationURL string `json:"registration_url"`
 	}
 	_ = json.Unmarshal(resp.body, &p)
@@ -133,7 +140,14 @@ func (c *Client) problem(resp response) *Error {
 			}
 		}
 	}
-	out := &Error{Code: p.Code, Status: resp.status, RetryAt: retryAt(resp.headers.Get("Retry-After"), p.RetryAt, c.clock())}
+	received := resp.received
+	if received.IsZero() {
+		received = c.clock()
+	}
+	out := &Error{Code: p.Code, Status: resp.status, RetryAt: retryAt(resp.headers.Get("Retry-After"), p.RetryAt, received)}
+	if resp.status == 403 && p.Code == "LIST_RATE_LIMIT" && p.RateLimitScope == accountMinuteScope {
+		out.RateLimitScope = accountMinuteScope
+	}
 	if p.Code == "API_KEY_REQUIRED" {
 		out.RegistrationURL = c.signup
 		if u, ok := endpoint(p.RegistrationURL, false); ok && u.Host != "" && !containsKey(c.apiKey, p.RegistrationURL) {

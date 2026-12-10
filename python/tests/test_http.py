@@ -787,6 +787,75 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.core.video_calls), 2)
         self.assertEqual(self.core.metered, [])
 
+    async def test_subscription_etag_stays_with_verified_credential_and_revalidates(self):
+        validators = []
+        etag = '"followed-v1"'
+        title = "Initial channel"
+
+        async def followed(request):
+            validators.append(request.headers.get("If-None-Match"))
+            if len(validators) == 1 or validators[-1] == etag and etag is not None:
+                return web.Response(status=304, headers={"ETag": etag})
+            return web.json_response({"items": [{
+                "channel_id": CHANNEL, "title": title, "subscribed_at": utc(self.now),
+            }]}, headers={"ETag": etag} if etag else {})
+
+        self.core.overrides[("GET", "/v1/subscriptions")] = followed
+        async with self.client(requests_per_second=100) as client:
+            first = await client.list_subscriptions()
+            self.assertEqual(await client.list_subscriptions(), first)
+            etag, title = '"followed-v2"', "Changed elsewhere"
+            self.assertEqual((await client.list_subscriptions())[0].title, title)
+            async with self.client(ROTATED_KEY, requests_per_second=100) as rotated:
+                self.assertEqual((await rotated.list_subscriptions())[0].title, title)
+            etag = None
+            await client.list_subscriptions()
+            await client.list_subscriptions()
+            self.core.revoked.add(KEY)
+            with self.assertRaises(UtuNotiError) as error:
+                await client.list_subscriptions()
+            self.assertEqual(error.exception.status, 401)
+        self.assertEqual(validators, [None, None, '"followed-v1"', '"followed-v1"', None, '"followed-v2"', None])
+
+    async def test_account_cooldown_is_shared_but_video_quota_does_not_block_other_routes(self):
+        retry = utc(self.now + 55)
+
+        async def hourly_limit(_request):
+            return problem(403, "LIST_RATE_LIMIT", retry_at=retry)
+
+        self.core.on_videos = hourly_limit
+        async with (
+            self.client(timeout=3, requests_per_second=100) as first,
+            self.client(ROTATED_KEY, timeout=3, requests_per_second=100) as rotated,
+            self.client(OTHER_KEY, timeout=3, requests_per_second=100) as other,
+        ):
+            with self.assertRaises(UtuNotiError) as hourly:
+                await first.get_videos(CHANNEL)
+            self.assertIsNone(hourly.exception.rate_limit_scope)
+            self.assertEqual(await rotated.list_subscriptions(), ())
+
+            async def minute_limit(request):
+                if request.headers["Authorization"] == f"Bearer {OTHER_KEY}":
+                    return web.json_response({"items": []})
+                return problem(403, "LIST_RATE_LIMIT", retry_at=retry, rate_limit_scope="account_minute")
+
+            self.core.overrides[("GET", "/v1/subscriptions")] = minute_limit
+            with self.assertRaises(UtuNotiError) as server_limit:
+                await first.list_subscriptions()
+            with self.assertRaises(UtuNotiError) as local_limit:
+                await rotated.subscribe(CHANNEL)
+            self.assertEqual(server_limit.exception.rate_limit_scope, "account_minute")
+            self.assertEqual(local_limit.exception.rate_limit_scope, "account_minute")
+            self.assertEqual(server_limit.exception.retry_at, local_limit.exception.retry_at)
+            self.assertEqual(await other.list_subscriptions(), ())
+        del first, rotated, other
+        async with self.client(ROTATED_KEY, timeout=3, requests_per_second=100) as fresh:
+            with self.assertRaises(UtuNotiError) as carried:
+                await fresh.subscribe(CHANNEL)
+            self.assertEqual(carried.exception.rate_limit_scope, "account_minute")
+            self.assertEqual(carried.exception.retry_at, server_limit.exception.retry_at)
+        self.assertFalse(any(method == "POST" for method, _, _ in self.core.calls))
+
     async def test_revocation_signal_blocks_existing_fresh_cache(self):
         async with self.client() as client:
             await client.get_videos(CHANNEL)

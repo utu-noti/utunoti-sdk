@@ -51,6 +51,7 @@ final class Rest implements AutoCloseable {
     private static final class Transmission {
         final Budget budget;
         final Gate gate;
+        final boolean minute;
         final boolean list;
         final boolean background;
         final Instant validatorExpiry;
@@ -58,9 +59,10 @@ final class Rest implements AutoCloseable {
         Instant sent;
         Runnable release = () -> {};
 
-        Transmission(Budget budget, Gate gate, boolean list, boolean background, Instant validatorExpiry, String validator) {
+        Transmission(Budget budget, Gate gate, boolean minute, boolean list, boolean background, Instant validatorExpiry, String validator) {
             this.budget = budget;
             this.gate = gate;
+            this.minute = minute;
             this.list = list;
             this.background = background;
             this.validatorExpiry = validatorExpiry;
@@ -85,13 +87,13 @@ final class Rest implements AutoCloseable {
                     var transmission = (Transmission) scope.clientContext.getAttribute(TRANSMISSION);
                     try {
                         transmission.release = transmission.gate.acquire(transmission.budget, interval,
-                                transmission.list, transmission.background);
+                                transmission.minute, transmission.list, transmission.background);
                     } catch (InterruptedException cancelled) {
                         Thread.currentThread().interrupt();
                         throw new InterruptedIOException();
                     }
                     transmission.sent = Instant.now();
-                    if (transmission.validator != null && transmission.validatorExpiry.isAfter(transmission.sent)) {
+                    if (transmission.validator != null && (transmission.validatorExpiry == null || transmission.validatorExpiry.isAfter(transmission.sent))) {
                         request.setHeader("If-None-Match", transmission.validator);
                     }
                     return chain.proceed(request, scope);
@@ -106,7 +108,7 @@ final class Rest implements AutoCloseable {
         request.setHeader("Accept", "application/json");
         if (!key.isEmpty()) request.setHeader("Authorization", "Bearer " + key);
         if (payload != null) request.setEntity(new StringEntity(payload.toString(), ContentType.APPLICATION_JSON));
-        var transmission = new Transmission(budget, gate, list, background, validatorExpiry, validator);
+        var transmission = new Transmission(budget, gate, !path.equals("/v1/me"), list, background, validatorExpiry, validator);
         Future<Response> task;
         try {
             task = workers.submit(() -> execute(request, transmission));
@@ -155,6 +157,12 @@ final class Rest implements AutoCloseable {
                     return new Response(status, headers, body, transmission.sent, Instant.now());
                 });
                 if (isRedirect(response.status)) throw new UtuNotiException("REDIRECT_BLOCKED", response.status, null, null);
+                if (response.status == 403 && transmission.minute) {
+                    UtuNotiException limited = problem(response);
+                    if ("account_minute".equals(limited.rateLimitScope()) && limited.retryAt() != null) {
+                        transmission.gate.deferMinute(limited);
+                    }
+                }
                 if (response.status == 429 || response.status == 503) {
                     Instant retry = problem(response).retryAt();
                     if (retry != null) transmission.gate.defer(retry);
@@ -193,8 +201,12 @@ final class Rest implements AutoCloseable {
                 // Fall back to the validated configured registration URL.
             }
         }
-        Instant retry = retryAt(response.header("retry-after"), body.path("retry_at").asText(null), response.received);
-        return new UtuNotiException(code, response.status, retry, signup);
+        String scope = response.status == 403 && code.equals("LIST_RATE_LIMIT")
+                && body.path("rate_limit_scope").asText("").equals("account_minute") ? "account_minute" : null;
+        String retryField = body.path("retry_at").asText(null);
+        Instant retry = scope == null ? null : Wire.timestamp(retryField);
+        if (retry == null) retry = retryAt(response.header("retry-after"), retryField, response.received);
+        return new UtuNotiException(code, response.status, retry, signup, scope);
     }
 
     static Instant httpDate(String date) {

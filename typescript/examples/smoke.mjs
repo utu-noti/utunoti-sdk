@@ -9,7 +9,38 @@ if (!UTUNOTI_BASE_URL || !UTUNOTI_API_KEY || !UTUNOTI_SMOKE_CHANNEL || !UTUNOTI_
 const client = new UtuNotiClient();
 let temporaryChannel;
 
+async function checkSubscriptionContract() {
+  assert.deepEqual(await client.listSubscriptions(), []);
+  assert.deepEqual(await client.listSubscriptions(), []);
+  assert.deepEqual((await client.listSubscriptions()).map(({ channel_id }) => channel_id), [UTUNOTI_SMOKE_CHANNEL]);
+  let retry;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(client.listSubscriptions(), (error) => {
+      assert.equal(error.status, 403);
+      assert.equal(error.code, "LIST_RATE_LIMIT");
+      assert.ok(Date.parse(error.retry_at) > Date.now());
+      if (retry !== undefined) assert.equal(error.retry_at, retry);
+      retry = error.retry_at;
+      return true;
+    });
+  }
+}
+
 try {
+  if (process.env.UTUNOTI_SMOKE_SUBSCRIPTION_CONTRACT === "1") {
+    await checkSubscriptionContract();
+  } else {
+    await checkOriginalSmoke();
+  }
+} finally {
+  try {
+    if (temporaryChannel) await client.unsubscribe(temporaryChannel);
+  } finally {
+    await client.close();
+  }
+}
+
+async function checkOriginalSmoke() {
   const identity = await client.me();
   assert.ok(identity.environment_id && identity.account_id && identity.notification_stream_id);
   const before = await client.getAccountQuota();
@@ -18,7 +49,8 @@ try {
   if (!prior.some((item) => item.channel_id === channel.channel_id)) temporaryChannel = channel.channel_id;
   assert.equal((await client.subscribe(channel.channel_id)).channel_id, channel.channel_id);
 
-  const lists = await Promise.all(Array.from({ length: 7 }, () => client.listSubscriptions()));
+  const reads = process.env.UTUNOTI_SMOKE_REAL_CORE === "1" ? 2 : 7;
+  const lists = await Promise.all(Array.from({ length: reads }, () => client.listSubscriptions()));
   for (const list of lists) assert.ok(list.some((item) => item.channel_id === channel.channel_id));
 
   const until = performance.now() + 60_000;
@@ -62,10 +94,4 @@ try {
   const changedThroughNewWindow = before.window_start !== after.window_start;
   if (!changedThroughNewWindow) assert.ok(after.used >= before.used);
   console.log("utu-noti SDK smoke passed for " + channel.channel_id + ".");
-} finally {
-  try {
-    if (temporaryChannel) await client.unsubscribe(temporaryChannel);
-  } finally {
-    await client.close();
-  }
 }

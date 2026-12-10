@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import os
@@ -148,17 +148,45 @@ async def _reader(
 _TRANSIENT = {"NETWORK_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE", "LIST_RATE_LIMIT"}
 
 
-async def _rebuild(client: UtuNotiClient, identity: Identity, anchor: str) -> None:
-    await asyncio.sleep(client._jitter(5.0))
+@dataclass
+class _Rebuild:
+    anchor: str | None = None
+    channels: tuple[str, ...] | None = None
+    completed: set[str] = field(default_factory=set)
+
+    def reset(self, anchor: str | None) -> None:
+        self.anchor = anchor
+        self.channels = None
+        self.completed.clear()
+
+
+async def _retry_minute[T](client: UtuNotiClient, fetch: Callable[[], Awaitable[T]]) -> T:
+    while True:
+        try:
+            return await fetch()
+        except UtuNotiError as exc:
+            if exc.rate_limit_scope != "account_minute" or exc.retry_at is None:
+                raise
+            await asyncio.sleep(max(0.0, exc.retry_at.timestamp() - client._clock()))
+
+
+async def _rebuild(client: UtuNotiClient, identity: Identity, anchor: str, progress: _Rebuild) -> None:
+    if progress.anchor != anchor:
+        progress.reset(anchor)
+        await asyncio.sleep(client._jitter(5.0))
 
     async def refill(channel_id: str) -> None:
-        result = await client._get_videos(channel_id, force=True, background=True)
+        result = await _retry_minute(client, lambda: client._get_videos(channel_id, force=True, background=True))
         if isinstance(result, RefreshPending):
             raise _Reconnect(result.retry_at.timestamp())
+        progress.completed.add(channel_id)
 
     try:
-        subscriptions = await client.list_subscriptions()
-        requests = [asyncio.create_task(refill(item.channel_id)) for item in subscriptions]
+        if progress.channels is None:
+            subscriptions = await _retry_minute(client, client.list_subscriptions)
+            progress.channels = tuple(item.channel_id for item in subscriptions)
+        requests = [asyncio.create_task(refill(channel)) for channel in progress.channels
+                    if channel not in progress.completed]
         try:
             await asyncio.gather(*requests)
         finally:
@@ -171,16 +199,17 @@ async def _rebuild(client: UtuNotiClient, identity: Identity, anchor: str) -> No
             raise
         raise _Reconnect(exc.retry_at.timestamp() if exc.retry_at else None) from None
     await client._store.call(client._store.set_stream, identity, StreamState(anchor, False, None))
+    progress.reset(None)
 
 
 async def _consume(
     client: UtuNotiClient, identity: Identity, ws: aiohttp.ClientWebSocketResponse,
     buffer: _Buffer, handler: Callable[[Event], Awaitable[None]], anchor: str | None,
-    auth_revision: int,
+    auth_revision: int, progress: _Rebuild,
 ) -> None:
     store = client._store
     if anchor is not None:
-        await _rebuild(client, identity, anchor)
+        await _rebuild(client, identity, anchor, progress)
     while True:
         entry = await buffer.pop()
         event = entry.event
@@ -204,7 +233,7 @@ async def _consume(
 async def _connected(
     client: UtuNotiClient, identity: Identity, ws: aiohttp.ClientWebSocketResponse,
     handler: Callable[[Event], Awaitable[None]], auth_revision: int,
-    enabled_after: dict[str, int] | None,
+    enabled_after: dict[str, int] | None, progress: _Rebuild,
 ) -> bool:
     store = client._store
     state = await store.call(store.stream_state, identity)
@@ -215,6 +244,7 @@ async def _connected(
     except TimeoutError:
         raise _Reconnect() from None
     if body.get("type") == "resume_unavailable":
+        progress.reset(None)
         await store.call(store.set_stream, identity, StreamState(None, True, None))
         # When the core has already refused a null cursor, back off before another attempt.
         return state.resume_cursor is not None
@@ -231,7 +261,7 @@ async def _connected(
     buffer = _Buffer(client._queue_events, client._queue_bytes)
     reader = asyncio.create_task(_reader(client, ws, buffer, enabled_after))
     consumer = asyncio.create_task(
-        _consume(client, identity, ws, buffer, handler, state.anchor, auth_revision),
+        _consume(client, identity, ws, buffer, handler, state.anchor, auth_revision, progress),
     )
     try:
         done, _ = await asyncio.wait((reader, consumer), return_when=asyncio.FIRST_COMPLETED)
@@ -254,6 +284,7 @@ async def _run_watch(
     auth_revision: int, enabled_after: dict[str, int] | None,
 ) -> None:
     attempt = 0
+    progress = _Rebuild()
     while True:
         client._check_open()
         client._guard_auth(auth_revision)
@@ -263,7 +294,7 @@ async def _run_watch(
             # Allow control frames even when a deliberately small event buffer is configured.
             ws = await client._transport.websocket(max(4096, client._queue_bytes + 1))
             async with ws:
-                if await _connected(client, identity, ws, handler, auth_revision, enabled_after):
+                if await _connected(client, identity, ws, handler, auth_revision, enabled_after, progress):
                     attempt = 0
                     continue
         except _Reconnect as exc:

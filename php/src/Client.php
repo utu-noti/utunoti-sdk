@@ -23,6 +23,9 @@ final class Client
     public const VIDEO_UPDATED = 'video.updated';
     private Store $store;
     private ?array $identity = null;
+    private ?array $subscriptionSnapshot = null;
+    /** @var array<string, ApiError> */
+    private static array $minuteCooldowns = [];
     private string $account;
     private float $nextSend = 0;
     private readonly float $interval;
@@ -60,8 +63,13 @@ final class Client
 
     public function me(): array
     {
+        return $this->identify(self::monotonic() + $this->timeout);
+    }
+
+    private function identify(float $deadline): array
+    {
         if ($this->identity === null) {
-            $identity = $this->call('GET', '/v1/me');
+            $identity = $this->call('GET', '/v1/me', deadline: $deadline);
             foreach (['environment_id', 'account_id', 'notification_stream_id'] as $key) {
                 self::required($identity, $key);
             }
@@ -73,7 +81,6 @@ final class Client
 
     public function getAccountQuota(): array
     {
-        $this->me();
         $quota = $this->call('GET', '/v1/usage');
         self::required($quota, 'phase');
         foreach (['window_start', 'reset_at', 'observed_at'] as $key) {
@@ -95,27 +102,42 @@ final class Client
         if (trim($input) === '' || ($this->apiKey !== '' && str_contains($input, $this->apiKey))) {
             throw new ApiError('INVALID_ARGUMENT');
         }
-        $this->me();
         return $this->channel($this->call('POST', '/v1/channels/resolve', ['input' => trim($input)]));
     }
 
     public function listSubscriptions(): array
     {
-        $this->me();
-        return array_map(fn (array $item) => $this->channel($item), self::items($this->call('GET', '/v1/subscriptions')));
+        $deadline = self::monotonic() + $this->timeout;
+        $this->identify($deadline);
+        $snapshot = $this->subscriptionSnapshot;
+        $etag = $snapshot['etag'] ?? null;
+        [$status, $headers, $raw] = $this->request('GET', '/v1/subscriptions', $deadline, null, $etag);
+        if ($status === 304) {
+            $returned = $headers['etag'] ?? $etag;
+            if ($snapshot !== null && self::weakTag($returned) === self::weakTag($etag)) {
+                return $snapshot['items'];
+            }
+            [$status, $headers, $raw] = $this->request('GET', '/v1/subscriptions', $deadline, null);
+        }
+        if ($status !== 200) {
+            throw $status === 304 ? new ApiError('PROTOCOL_ERROR', 304) : $this->problem($status, $headers, $raw);
+        }
+        $items = array_map(fn (array $item) => $this->channel($item), self::items(self::decode($raw)));
+        $etag = $headers['etag'] ?? null;
+        $this->subscriptionSnapshot = self::validTag($etag) && ($this->apiKey === '' || !str_contains($etag, $this->apiKey))
+            ? ['etag' => $etag, 'items' => $items] : null;
+        return $items;
     }
 
     public function subscribe(string $channelId): array
     {
         self::validateChannel($channelId);
-        $this->me();
         return $this->channel($this->call('POST', '/v1/subscriptions', ['channel_id' => $channelId], [200, 201]));
     }
 
     public function unsubscribe(string $channelId): void
     {
         self::validateChannel($channelId);
-        $this->me();
         $this->call('DELETE', '/v1/subscriptions/' . $channelId, null, [204]);
     }
 
@@ -124,7 +146,7 @@ final class Client
     {
         self::validateChannel($channelId);
         $deadline = self::monotonic() + $this->timeout;
-        $this->me();
+        $this->identify($deadline);
         // PHP calls are synchronous. The lock also coalesces simultaneous requests
         // from separate client instances using the same local cache directory.
         $lock = $this->store->lock($this->account . '-' . $channelId, 'videos');
@@ -144,8 +166,9 @@ final class Client
     {
         self::validateChannel($channelId);
         $path = "/v1/channels/$channelId/videos/page" . ($cursor === null ? '' : $this->catalogQuery($cursor));
-        $this->me();
-        [$status, $headers, $raw] = $this->request('GET', $path, self::monotonic() + $this->timeout, null);
+        $deadline = self::monotonic() + $this->timeout;
+        $this->identify($deadline);
+        [$status, $headers, $raw] = $this->request('GET', $path, $deadline, null);
         if ($status === 202) {
             $pending = self::decode($raw);
             if (($pending['code'] ?? null) !== 'LIST_REFRESH_PENDING') {
@@ -175,7 +198,6 @@ final class Client
     {
         self::validateChannel($channelId);
         $path = "/v1/channels/$channelId/video-changes" . $this->catalogQuery($cursor);
-        $this->me();
         $page = $this->call('GET', $path);
         $items = self::items($page);
         if (($page['channel_id'] ?? null) !== $channelId || count($items) > 50
@@ -257,7 +279,7 @@ final class Client
                     continue;
                 }
                 $returned = $headers['etag'] ?? $etag;
-                if (preg_replace('/^W\//', '', $returned) !== preg_replace('/^W\//', '', $etag)) {
+                if (self::weakTag($returned) !== self::weakTag($etag)) {
                     throw new ApiError('PROTOCOL_ERROR', 304);
                 }
                 $list = $this->videoList(self::decode($cache['body']), $channelId);
@@ -277,7 +299,7 @@ final class Client
                 continue;
             }
             $error = $this->problem($status, $headers, $raw);
-            if ($error->errorCode === 'LIST_RATE_LIMIT') {
+            if ($error->errorCode === 'LIST_RATE_LIMIT' && $error->rateLimitScope !== 'account_minute') {
                 $this->store->deferLists($this->account, $error->retryAt ?? microtime(true) + 1);
             }
             if ($status !== 503 || $attempt === 2
@@ -292,7 +314,6 @@ final class Client
     public function configureEventTypes(array $eventTypes, string $consumerId = 'default'): void
     {
         $settings = $this->eventConsumer($consumerId, $eventTypes);
-        $this->me();
         $this->selectEvents($settings);
     }
 
@@ -320,7 +341,6 @@ final class Client
             }
             $body['limit'] = $limit;
         }
-        $this->me();
         $page = $this->call('POST', '/v1/events/pull', $body);
         $events = $page['events'] ?? null;
         $next = $page['next_cursor'] ?? null;
@@ -352,7 +372,6 @@ final class Client
         $body = $this->eventConsumer($consumerId, null);
         $this->validateEventCursor($cursor);
         $body['cursor'] = $cursor;
-        $this->me();
         $result = $this->call('POST', '/v1/events/ack', $body);
         if (($result['confirmed'] ?? null) !== true) {
             throw new ApiError('PROTOCOL_ERROR', 200);
@@ -443,6 +462,8 @@ final class Client
             if ($eventTypes !== null && (!$stop || !$stop())) {
                 [$enabledAfter, $registrationCursor] = $this->selectEvents($settings);
             }
+            $rebuildAnchor = null;
+            $rebuildPending = null;
             while (!$stop || !$stop()) {
                 $config = new Configuration();
                 $config->setTimeout(5);
@@ -463,6 +484,7 @@ final class Client
                         return;
                     }
                     if (($ready['type'] ?? null) === 'resume_unavailable') {
+                        $rebuildAnchor = $rebuildPending = null;
                         $this->store->invalidate($this->account);
                         $this->store->setStream($scope, null, true);
                         continue;
@@ -473,16 +495,20 @@ final class Client
                     $cursor = self::required($ready, 'cursor');
                     $rebuilding = (bool)$stream['rebuilding'];
                     $this->store->setStream($scope, $cursor, $rebuilding);
+                    $buffer = new \SplQueue();
                     if ($rebuilding) {
-                        $retryAt = $this->rebuild();
-                        if ($retryAt !== null) {
-                            self::pause(max(0.25, $retryAt - microtime(true)), $stop);
-                            continue;
+                        if ($rebuildAnchor !== $cursor) {
+                            $rebuildAnchor = $cursor;
+                            $rebuildPending = null;
+                        }
+                        if (!$this->rebuildWhileConnected($socket, $rebuildPending, $buffer, $stop)) {
+                            return;
                         }
                         $this->store->setStream($scope, $cursor, false);
+                        $rebuildAnchor = $rebuildPending = null;
                     }
                     while (!$stop || !$stop()) {
-                        $frame = self::receive($socket, $stop);
+                        $frame = $buffer->isEmpty() ? self::receive($socket, $stop) : $buffer->dequeue();
                         if ($frame === null) {
                             return;
                         }
@@ -515,25 +541,58 @@ final class Client
         }
     }
 
-    private function rebuild(): ?float
-    {
-        foreach ($this->listSubscriptions() as $subscription) {
+    private function rebuildWhileConnected(
+        Socket $socket,
+        ?array &$pending,
+        \SplQueue $buffer,
+        ?callable $stop,
+    ): bool {
+        $bufferBytes = 0;
+        $lastFrame = self::monotonic();
+        while (!$stop || !$stop()) {
             try {
-                $result = $this->getVideos($subscription['channel_id']);
+                if (($cooldown = $this->activeMinuteCooldown()) !== null) {
+                    throw $cooldown;
+                }
+                $this->rebuild($pending);
+                return true;
             } catch (ApiError $failure) {
-                if ($failure->errorCode === 'CHANNEL_NOT_FOUND') {
-                    continue;
+                if (!in_array($failure->errorCode, ['LIST_RATE_LIMIT', 'LIST_REFRESH_PENDING'], true)) {
+                    throw $failure;
                 }
-                if ($failure->errorCode === 'LIST_RATE_LIMIT') {
-                    return $failure->retryAt ?? microtime(true) + 1;
-                }
-                throw $failure;
+                $retryAt = max(microtime(true) + 0.05, $failure->retryAt ?? microtime(true) + 1);
             }
-            if (($result['code'] ?? null) === 'LIST_REFRESH_PENDING') {
-                return self::utc($result['retry_at']) ?? microtime(true) + 1;
+            while (microtime(true) < $retryAt && (!$stop || !$stop())) {
+                $message = self::receiveMessage($socket, $lastFrame);
+                if ($message !== null) {
+                    $content = $message->getContent();
+                    $bufferBytes += strlen($content);
+                    if ($bufferBytes > 4 * self::MAX_BODY || $buffer->count() >= 1000) {
+                        throw new ConnectionClosedException();
+                    }
+                    $buffer->enqueue(self::decode($content));
+                }
             }
         }
-        return null;
+        return false;
+    }
+
+    private function rebuild(?array &$pending): void
+    {
+        $pending ??= array_column($this->listSubscriptions(), 'channel_id');
+        foreach ($pending as $index => $channelId) {
+            try {
+                $result = $this->getVideos($channelId);
+                if (($result['code'] ?? null) === 'LIST_REFRESH_PENDING') {
+                    throw new ApiError('LIST_REFRESH_PENDING', 202, self::utc($result['retry_at']));
+                }
+            } catch (ApiError $failure) {
+                if ($failure->errorCode !== 'CHANNEL_NOT_FOUND') {
+                    throw $failure;
+                }
+            }
+            unset($pending[$index]);
+        }
     }
 
     private function event(
@@ -583,28 +642,42 @@ final class Client
     {
         $lastFrame = self::monotonic();
         while (!$stop || !$stop()) {
-            try {
-                $message = $socket->receive();
-            } catch (ConnectionTimeoutException $error) {
-                if (self::monotonic() - $lastFrame > 40) {
-                    throw new ConnectionClosedException();
-                }
-                continue;
-            }
-            if ($message instanceof Close) {
-                throw new ConnectionClosedException();
-            }
-            if ($message instanceof Text) {
+            if (($message = self::receiveMessage($socket, $lastFrame)) !== null) {
                 return self::decode($message->getContent());
             }
-            $lastFrame = self::monotonic();
         }
         return null;
     }
 
-    private function call(string $method, string $path, ?array $body = null, array $expected = [200]): array
+    private static function receiveMessage(Socket $socket, float &$lastFrame): ?Text
     {
-        [$status, $headers, $raw] = $this->request($method, $path, self::monotonic() + $this->timeout, $body);
+        try {
+            $message = $socket->receive();
+        } catch (ConnectionTimeoutException) {
+            if (self::monotonic() - $lastFrame > 40) {
+                throw new ConnectionClosedException();
+            }
+            return null;
+        }
+        if ($message instanceof Close) {
+            throw new ConnectionClosedException();
+        }
+        $lastFrame = self::monotonic();
+        return $message instanceof Text ? $message : null;
+    }
+
+    private function call(
+        string $method,
+        string $path,
+        ?array $body = null,
+        array $expected = [200],
+        ?float $deadline = null,
+    ): array {
+        if ($path !== '/v1/me') {
+            $deadline ??= self::monotonic() + $this->timeout;
+            $this->identify($deadline);
+        }
+        [$status, $headers, $raw] = $this->request($method, $path, $deadline ?? self::monotonic() + $this->timeout, $body);
         if (!in_array($status, $expected, true)) {
             throw $this->problem($status, $headers, $raw);
         }
@@ -613,6 +686,12 @@ final class Client
 
     private function request(string $method, string $path, float $deadline, ?array $body, ?string $etag = null): array
     {
+        if ($path !== '/v1/me') {
+            $cooldown = $this->activeMinuteCooldown();
+            if ($cooldown !== null && !self::delay($cooldown->retryAt - microtime(true), $deadline)) {
+                throw $cooldown;
+            }
+        }
         $this->pace($deadline);
         $remaining = (int)floor(($deadline - self::monotonic()) * 1000);
         if ($remaining <= 0) {
@@ -622,7 +701,7 @@ final class Client
         if ($this->apiKey !== '') {
             $headers[] = 'Authorization: Bearer ' . $this->apiKey;
         }
-        if ($etag !== null && preg_match('/^(?:W\/)?"[\x21\x23-\x7e]*"$/D', $etag)) {
+        if (self::validTag($etag)) {
             $headers[] = 'If-None-Match: ' . $etag;
         }
         $responseHeaders = [];
@@ -677,6 +756,22 @@ final class Client
         } finally {
             curl_close($curl);
         }
+    }
+
+    private function activeMinuteCooldown(): ?ApiError
+    {
+        $cooldown = self::$minuteCooldowns[$this->account] ?? null;
+        return $cooldown !== null && $cooldown->retryAt > microtime(true) ? $cooldown : null;
+    }
+
+    private static function validTag(?string $etag): bool
+    {
+        return $etag !== null && preg_match('/^(?:W\/)?"[\x21\x23-\x7e]*"$/D', $etag) === 1;
+    }
+
+    private static function weakTag(string $etag): string
+    {
+        return str_starts_with($etag, 'W/') ? substr($etag, 2) : $etag;
     }
 
     private function pace(float $deadline): void
@@ -744,6 +839,7 @@ final class Client
         $registration = null;
         if ($status === 401) {
             $this->identity = null;
+            $this->subscriptionSnapshot = null;
             if ($this->apiKey === '') {
                 $code = 'API_KEY_REQUIRED';
                 $registration = $this->base . '/login';
@@ -751,7 +847,18 @@ final class Client
                 $code = 'INVALID_API_KEY';
             }
         }
-        return new ApiError($code, $status, self::retryAt($headers, $body), $registration);
+        $scope = $status === 403 && $code === 'LIST_RATE_LIMIT'
+            && ($body['rate_limit_scope'] ?? null) === 'account_minute' ? 'account_minute' : null;
+        $retryAt = ($scope === null ? null : self::utc($body['retry_at'] ?? null)) ?? self::retryAt($headers, $body);
+        $error = new ApiError($code, $status, $retryAt, $registration, $scope);
+        if ($scope !== null && $retryAt !== null && $this->identity !== null) {
+            $now = microtime(true);
+            self::$minuteCooldowns = array_filter(self::$minuteCooldowns, static fn (ApiError $entry) => $entry->retryAt > $now);
+            if ($retryAt > (self::$minuteCooldowns[$this->account]->retryAt ?? $now)) {
+                self::$minuteCooldowns[$this->account] = $error;
+            }
+        }
+        return $error;
     }
 
     private static function retryAt(array $headers, array $body): ?float
@@ -767,7 +874,11 @@ final class Client
         if (!is_string($value) || !preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/D', $value)) {
             return null;
         }
-        return strtotime($value) ?: null;
+        try {
+            return (float)(new \DateTimeImmutable($value))->format('U.u');
+        } catch (\Exception) {
+            return null;
+        }
     }
 
     private static function decode(string $raw): array

@@ -193,6 +193,8 @@ export class Transport {
       status: response.status,
       retry_at: retry === undefined ? undefined : new Date(retry).toISOString(),
       registration_url,
+      rate_limit_scope: response.status === 403 && code === "LIST_RATE_LIMIT" &&
+        body.rate_limit_scope === "account_minute" ? "account_minute" : undefined,
     });
   }
 

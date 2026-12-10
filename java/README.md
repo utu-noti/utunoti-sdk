@@ -7,7 +7,7 @@ mvn verify
 mvn install
 ```
 
-Maven installs the local build using the version in `pom.xml`. The published v0.3.1 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.3.1`.
+Maven installs the local build using the version in `pom.xml`. The published v0.3.2 ZIP includes a JAR and POM for the local Maven coordinate `com.utunoti:utunoti-sdk:0.3.2`.
 
 ## Usage
 
@@ -31,10 +31,18 @@ try (var client = new UtuNotiClient()) {
 ```
 
 - Call `me()`, `getAccountQuota()`, `resolveChannel()`, `listSubscriptions()`, `follow()`, `unfollow()`, `getVideos()`, or `watch()`. Threads can share a client. Interrupting a thread cancels its current wait.
-- The default rate is four requests per second, with at least 250 ms between requests. This includes initial authentication, REST calls, retries, and WebSocket handshakes. Authenticated clients for the same environment and account share a dispatch schedule within one JVM. The default 30-second operation deadline includes waiting. Video list requests respect `Retry-After` and `retry_at` and allow up to three attempts. REST uses Apache HttpClient 5, and WebSocket uses the JDK HTTP client. Both refuse redirects.
+- The default transport pacing is four requests per second, with at least 250 ms between requests. This includes initial authentication, REST calls, retries, and WebSocket handshakes. Authenticated clients for the same environment and account share a dispatch schedule within one JVM. The default 30-second operation deadline includes waiting. Video list requests respect `Retry-After` and `retry_at` and allow up to three attempts. REST uses Apache HttpClient 5, and WebSocket uses the JDK HTTP client. Both refuse redirects.
 - Video cache entries are scoped by environment, account, and channel. At soft expiry, the SDK revalidates with an `ETag`. At hard expiry, it removes the cached body. Overlapping list requests on the same client share work. A file lock protects cache writes when JVMs share a cache directory.
 - `watch(event -> ...)` uses the notification stream associated with the API key's account. The SDK saves the event ID and cursor and sends an ACK after the callback succeeds. Use the event ID to deduplicate external side effects. List changes mark cached data for revalidation. If the replay window expires, the SDK rebuilds the followed channels' recent video lists before processing subsequent events. Interrupt the thread running `watch` to stop receiving events.
 - `UtuNotiException` preserves the error code, available HTTP status, and applicable retry time. If the service is still refreshing videos, the SDK provides a `RefreshPending` exception.
+
+### Account limits and followed channels
+
+The service allows up to 10 rate-limited requests per account in any rolling 60 seconds. SDK keys and MCP operations that use this account limit share it. The requests-per-second setting controls local transport pacing. Video retrieval has its own quota.
+
+After verifying the service environment and account, the SDK shares an account minute cooldown across clients in the same process. A rate-limited REST request waits if its deadline allows. Otherwise it returns `LIST_RATE_LIMIT` with the service's `retry_at`. Video quota retries apply only to video retrieval. HTTP event recovery and snapshot rebuild requests can wait for the account minute limit. WebSocket handshakes, automatic replay, and acknowledgements sent over the socket follow their existing rules.
+
+Each call to `listSubscriptions()` checks with the service after verifying the credential. The SDK uses a private ETag and reuses its stored body when the service confirms it with 304. A 200 refreshes the list, including changes made by another client. Both responses use one request from the minute limit and leave the video quota unchanged.
 
 ## Paged video catalogs
 

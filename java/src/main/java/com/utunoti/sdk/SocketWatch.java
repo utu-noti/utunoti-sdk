@@ -15,6 +15,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -38,6 +39,8 @@ final class SocketWatch {
     private final ObjectNode settings;
     private final Identity checkpoint;
     private final HttpClient http;
+    private String rebuildAnchor;
+    private ArrayDeque<String> rebuildPending;
 
     SocketWatch(UtuNotiClient client, UtuNotiClient.Authorization auth, UtuNotiClient.Handler handler,
                 ObjectNode settings) {
@@ -90,7 +93,7 @@ final class SocketWatch {
 
     private WebSocket connect(Listener listener) throws UtuNotiException, InterruptedException {
         Budget budget = Budget.start(client.timeout);
-        auth.gate.acquire(budget, client.interval, false, false);
+        auth.gate.acquire(budget, client.interval, false, false, false);
         String scheme = client.base.getScheme().equals("https") ? "wss" : "ws";
         URI endpoint = URI.create(scheme + "://" + client.base.getRawAuthority() + "/v1/ws");
         Duration remaining = budget.duration();
@@ -134,6 +137,8 @@ final class SocketWatch {
         JsonNode initial = next(listener, Duration.ofSeconds(10));
         String type = Wire.text(initial, "type", false, 0);
         if (type.equals("resume_unavailable")) {
+            rebuildAnchor = null;
+            rebuildPending = null;
             client.store.stream(Budget.start(client.timeout), checkpoint, null, true, null);
             return resume != null;
         }
@@ -142,14 +147,11 @@ final class SocketWatch {
         if (resume != null && !resume.equals(anchor)) throw Wire.protocol(0);
         if (saved.rebuilding()) {
             client.store.stream(Budget.start(client.timeout), checkpoint, null, true, anchor);
-            pause(ThreadLocalRandom.current().nextLong(5_000_000_001L));
-            for (var subscription : client.listSubscriptions()) {
-                listener.check();
-                client.videos(Budget.start(client.timeout), subscription.channelId(), true);
-            }
-            listener.check();
+            rebuild(listener, anchor);
         }
         client.store.stream(Budget.start(client.timeout), checkpoint, anchor, false, null);
+        rebuildAnchor = null;
+        rebuildPending = null;
         while (true) {
             JsonNode frame = next(listener, null);
             if (!Wire.text(frame, "type", false, 0).equals("event")) throw Wire.protocol(0);
@@ -172,6 +174,44 @@ final class SocketWatch {
             client.check(auth);
             send(socket, "ack", cursor);
         }
+    }
+
+    private void rebuild(Listener listener, String anchor) throws UtuNotiException, InterruptedException {
+        if (!anchor.equals(rebuildAnchor)) {
+            rebuildAnchor = anchor;
+            rebuildPending = null;
+            pause(ThreadLocalRandom.current().nextLong(5_000_000_001L), listener);
+        }
+        while (rebuildPending == null) {
+            listener.check();
+            try {
+                var list = client.subscriptions(Budget.start(client.timeout), auth);
+                rebuildPending = new ArrayDeque<>();
+                for (var subscription : list) rebuildPending.add(subscription.channelId());
+            } catch (UtuNotiException problem) {
+                waitForRebuild(listener, problem);
+            }
+        }
+        while (!rebuildPending.isEmpty()) {
+            listener.check();
+            try {
+                client.videos(Budget.start(client.timeout), rebuildPending.getFirst(), true);
+            } catch (UtuNotiException problem) {
+                if (!problem.code().equals("CHANNEL_NOT_FOUND")) {
+                    waitForRebuild(listener, problem);
+                    continue;
+                }
+            }
+            rebuildPending.removeFirst();
+        }
+        listener.check();
+    }
+
+    private void waitForRebuild(Listener listener, UtuNotiException problem)
+            throws UtuNotiException, InterruptedException {
+        if (!problem.code().equals("LIST_RATE_LIMIT") && !problem.code().equals("LIST_REFRESH_PENDING")) throw problem;
+        long delay = problem.retryAt() == null ? 1_000_000_000L : Math.max(50_000_000L, Scheduling.delay(problem.retryAt()));
+        pause(delay, listener);
     }
 
     private static boolean selected(Event event, JsonNode frame, EventSelection selection) throws UtuNotiException {
@@ -212,9 +252,14 @@ final class SocketWatch {
     }
 
     private void pause(long wait) throws UtuNotiException, InterruptedException {
+        pause(wait, null);
+    }
+
+    private void pause(long wait, Listener listener) throws UtuNotiException, InterruptedException {
         long deadline = System.nanoTime() + wait;
         while (deadline - System.nanoTime() > 0) {
             client.check(auth);
+            if (listener != null) listener.check();
             TimeUnit.NANOSECONDS.sleep(Math.max(0, Math.min(100_000_000, deadline - System.nanoTime())));
         }
     }

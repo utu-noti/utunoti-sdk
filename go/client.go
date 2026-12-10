@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,10 +60,16 @@ type Client struct {
 }
 
 type authorization struct {
-	identity Identity
-	account  *accountState
-	lifetime context.Context
-	cancel   context.CancelCauseFunc
+	identity      Identity
+	account       *accountState
+	lifetime      context.Context
+	cancel        context.CancelCauseFunc
+	subscriptions *subscriptionSnapshot // guarded by Client.authMu
+}
+
+type subscriptionSnapshot struct {
+	etag  string
+	items []Subscription
 }
 
 type videoKey struct {
@@ -238,7 +245,7 @@ func (c *Client) verify(ctx context.Context) (*authorization, error) {
 	if c.apiKey == "" && c.base.Host == "" {
 		return nil, &Error{Code: "API_KEY_REQUIRED", Status: 401, RegistrationURL: c.signup}
 	}
-	resp, err := c.request(ctx, gate, false, false, http.MethodGet, "/v1/me", nil, "")
+	resp, err := c.request(ctx, gate, transportOnly, false, http.MethodGet, "/v1/me", nil, "")
 	if err != nil {
 		if c.apiKey == "" && ctx.Err() == nil {
 			return nil, &Error{Code: "API_KEY_REQUIRED", Status: 401, RegistrationURL: c.signup}
@@ -261,7 +268,7 @@ func (c *Client) verify(ctx context.Context) (*authorization, error) {
 	if err := c.store.update(ctx, identity, c.clock(), func(_ *diskState) bool { return false }); err != nil {
 		return nil, err
 	}
-	account := verifiedAccount(identity)
+	account := verifiedAccount(c.base.String(), identity)
 	account.gate.join(gate)
 	c.initial.forwardTo(&account.gate)
 	c.authMu.Lock()
@@ -298,20 +305,29 @@ func (c *Client) Me(ctx context.Context) (Identity, error) {
 	return auth.identity, context.Cause(auth.lifetime)
 }
 
-func (c *Client) call(ctx context.Context, method, path string, input, output any, expected ...int) (response, error) {
+func (c *Client) authenticatedOperation(ctx context.Context) (context.Context, *authorization, func(), error) {
 	ctx, done := c.operation(ctx, true)
-	defer done()
 	auth, err := c.verified(ctx)
 	if err != nil {
-		return response{}, err
+		done()
+		return nil, nil, nil, err
+	}
+	if err := context.Cause(auth.lifetime); err != nil {
+		done()
+		return nil, nil, nil, err
 	}
 	tracked, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(auth.lifetime, cancel)
-	defer func() { stop(); cancel() }()
-	if err := context.Cause(auth.lifetime); err != nil {
+	return tracked, auth, func() { stop(); cancel(); done() }, nil
+}
+
+func (c *Client) call(ctx context.Context, method, path string, input, output any, expected ...int) (response, error) {
+	tracked, auth, done, err := c.authenticatedOperation(ctx)
+	if err != nil {
 		return response{}, err
 	}
-	resp, err := c.request(tracked, &auth.account.gate, false, false, method, path, input, "")
+	defer done()
+	resp, err := c.request(tracked, &auth.account.gate, accountRequest, false, method, path, input, "")
 	if authError := context.Cause(auth.lifetime); authError != nil {
 		return response{}, authError
 	}
@@ -369,11 +385,52 @@ func (c *Client) validChannel(channel string) bool {
 
 // ListSubscriptions returns the account's currently followed channels.
 func (c *Client) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
+	tracked, auth, done, err := c.authenticatedOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	c.authMu.Lock()
+	candidate := auth.subscriptions
+	c.authMu.Unlock()
+	query := func(etag string) (response, error) {
+		resp, err := c.request(tracked, &auth.account.gate, accountRequest, false, http.MethodGet, "/v1/subscriptions", nil, etag)
+		if authError := context.Cause(auth.lifetime); authError != nil {
+			return response{}, authError
+		}
+		return resp, err
+	}
+	var etag string
+	if candidate != nil {
+		etag = candidate.etag
+	}
+	resp, err := query(etag)
+	if err == nil && resp.status == 304 && candidate == nil {
+		resp, err = query("")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resp.status == 304 {
+		tag := resp.headers.Get("ETag")
+		if candidate == nil || tag != "" && strings.TrimPrefix(tag, "W/") != strings.TrimPrefix(etag, "W/") {
+			return nil, protocol(304)
+		}
+		items := slices.Clone(candidate.items)
+		c.authMu.Lock()
+		defer c.authMu.Unlock()
+		if err := context.Cause(auth.lifetime); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+	if resp.status != 200 {
+		return nil, c.reject(auth, c.problem(resp))
+	}
 	var list struct {
 		Items []Subscription `json:"items"`
 	}
-	resp, err := c.call(ctx, http.MethodGet, "/v1/subscriptions", nil, &list, 200)
-	if err != nil {
+	if err := c.decode(resp, &list); err != nil {
 		return nil, err
 	}
 	if list.Items == nil {
@@ -384,6 +441,19 @@ func (c *Client) ListSubscriptions(ctx context.Context) ([]Subscription, error) 
 		if !item.normalize() || !utc(item.SubscribedAt) {
 			return nil, protocol(resp.status)
 		}
+	}
+	etag = resp.headers.Get("ETag")
+	var next *subscriptionSnapshot
+	if entityTag.MatchString(etag) && !containsKey(c.apiKey, etag) {
+		next = &subscriptionSnapshot{etag: etag, items: slices.Clone(list.Items)}
+	}
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if err := context.Cause(auth.lifetime); err != nil {
+		return nil, err
+	}
+	if auth.subscriptions == candidate {
+		auth.subscriptions = next
 	}
 	return list.Items, nil
 }

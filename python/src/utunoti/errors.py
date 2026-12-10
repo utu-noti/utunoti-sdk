@@ -6,7 +6,7 @@ _MESSAGES = {
     "INVALID_API_KEY": "The API key is invalid or revoked. Set UTUNOTI_API_KEY to a valid key.",
     "SUBSCRIPTION_REQUIRED": "Check the account's subscription on the utu-noti website.",
     "SUBSCRIPTION_LIMIT": "The account has reached its channel subscription limit.",
-    "LIST_RATE_LIMIT": "The account has reached its video list request limit.",
+    "LIST_RATE_LIMIT": "The account has reached a request limit.",
     "LIST_REFRESH_PENDING": "The service is still refreshing the video list.",
     "WS_CONNECTION_LIMIT": "The account has reached its notification connection limit.",
     "CHANNEL_NOT_FOUND": "Public channel not found. Check the channel and try again.",
@@ -39,9 +39,11 @@ class UtuNotiError(Exception):
         status: int | None = None,
         retry_at: datetime | None = None,
         registration_url: str | None = None,
+        rate_limit_scope: str | None = None,
     ) -> None:
         self.code = code
         self.status = status
         self.retry_at = retry_at
         self.registration_url = registration_url
+        self.rate_limit_scope = rate_limit_scope
         super().__init__(_MESSAGES.get(code, _MESSAGES["HTTP_ERROR"]))

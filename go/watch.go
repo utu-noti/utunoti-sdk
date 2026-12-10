@@ -84,6 +84,7 @@ func (c *Client) WatchWithOptions(ctx context.Context, options WatchOptions, han
 			}
 		}
 	}
+	var progress rebuildProgress
 	for attempt := 0; ; attempt++ {
 		if err := context.Cause(auth.lifetime); err != nil {
 			return err
@@ -95,7 +96,7 @@ func (c *Client) WatchWithOptions(ctx context.Context, options WatchOptions, han
 		ws, err := c.connect(tracked, &auth.account.gate)
 		if err == nil {
 			immediate := false
-			immediate, err = c.connected(tracked, streamID, ws, selection, handler)
+			immediate, err = c.connected(tracked, streamID, ws, selection, handler, &progress)
 			_ = ws.Close()
 			if immediate {
 				attempt = 0
@@ -146,7 +147,7 @@ func (c *Client) WatchWithOptions(ctx context.Context, options WatchOptions, han
 func (c *Client) connect(ctx context.Context, gate *gate) (*websocket.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	if _, err := gate.wait(ctx, c.interval, false, false); err != nil {
+	if _, err := gate.wait(ctx, c.interval, transportOnly, false); err != nil {
 		return nil, err
 	}
 	target := c.base
@@ -185,7 +186,7 @@ func (c *Client) connect(ctx context.Context, gate *gate) (*websocket.Conn, erro
 	return nil, c.problem(response{status: resp.StatusCode, headers: resp.Header, body: body})
 }
 
-func (c *Client) connected(ctx context.Context, id Identity, ws *websocket.Conn, selection *eventSelection, handler func(context.Context, Event) error) (bool, error) {
+func (c *Client) connected(ctx context.Context, id Identity, ws *websocket.Conn, selection *eventSelection, handler func(context.Context, Event) error, progress *rebuildProgress) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })
@@ -217,6 +218,7 @@ func (c *Client) connected(ctx context.Context, id Identity, ws *websocket.Conn,
 		return false, err
 	}
 	if initial.Type == "resume_unavailable" {
+		*progress = rebuildProgress{}
 		err := c.store.saveStream(ctx, id, c.clock(), "", true, "")
 		return err == nil && cursor != "", err
 	}
@@ -245,12 +247,13 @@ func (c *Client) connected(ctx context.Context, id Identity, ws *websocket.Conn,
 	// Ensure the single reader has exited before the stream lock can be reused.
 	defer func() { cancel(); _ = ws.Close(); <-readResult }()
 	if state.Rebuilding {
-		if err := c.rebuild(ctx); err != nil {
+		if err := c.rebuild(ctx, anchor, progress); err != nil {
 			return false, c.readFailure(ctx, readResult, err)
 		}
 		if err := c.store.saveStream(ctx, id, c.clock(), anchor, false, ""); err != nil {
 			return false, c.readFailure(ctx, readResult, err)
 		}
+		*progress = rebuildProgress{}
 	}
 	for {
 		select {
@@ -377,22 +380,54 @@ func (c *Client) consume(ctx context.Context, id Identity, ws *websocket.Conn, f
 	return writeFrame(ws, wireMessage{Type: "ack", Cursor: frame.Cursor})
 }
 
-func (c *Client) rebuild(ctx context.Context) error {
-	if err := wait(ctx, c.jitter(5*time.Second)); err != nil {
-		return err
+type rebuildProgress struct {
+	anchor        string
+	subscriptions []Subscription
+	next          int
+}
+
+func retryMinute[T any](ctx context.Context, clock func() time.Time, fetch func() (T, error)) (T, error) {
+	for {
+		result, err := fetch()
+		var limit *Error
+		if !errors.As(err, &limit) || limit.RateLimitScope != accountMinuteScope || limit.RetryAt.IsZero() {
+			return result, err
+		}
+		if err := wait(ctx, limit.RetryAt.Sub(clock())); err != nil {
+			return result, err
+		}
 	}
-	subscriptions, err := c.ListSubscriptions(ctx)
-	if err != nil {
-		return err
+}
+
+func (c *Client) rebuild(ctx context.Context, anchor string, progress *rebuildProgress) error {
+	if progress.anchor != anchor {
+		*progress = rebuildProgress{anchor: anchor}
+		if err := wait(ctx, c.jitter(5*time.Second)); err != nil {
+			return err
+		}
 	}
-	for _, item := range subscriptions {
-		if _, err := c.getVideos(ctx, item.ChannelID, true); err != nil {
+	if progress.subscriptions == nil {
+		subscriptions, err := retryMinute(ctx, c.clock, func() ([]Subscription, error) {
+			return c.ListSubscriptions(ctx)
+		})
+		if err != nil {
+			return err
+		}
+		progress.subscriptions = subscriptions
+	}
+	for progress.next < len(progress.subscriptions) {
+		item := progress.subscriptions[progress.next]
+		_, err := retryMinute(ctx, c.clock, func() (VideoList, error) {
+			return c.getVideos(ctx, item.ChannelID, true)
+		})
+		if err != nil {
 			var pending *RefreshPending
 			if errors.As(err, &pending) {
 				return reconnect{retry: pending.RetryAt}
 			}
 			return err
 		}
+		progress.next++
 	}
 	return nil
 }

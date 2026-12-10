@@ -6,7 +6,7 @@ import { UtuNotiError } from "./errors.js";
 import * as models from "./models.js";
 import type { AccountQuota, Channel, EventPage, EventType, Identity, JsonObject, RefreshPending, Subscription,
   VideoChanges, VideoList, VideoPage } from "./models.js";
-import { type Account, accountFor, backoff, deadline, delay, Flights, isError, originPacer, type Pacer, rememberAccount, verifiedAccount, waitFor } from "./scheduling.js";
+import { type Account, accountFor, backoff, deadline, delay, Flights, isError, minuteNotice, originPacer, type Pacer, rememberAccount, rememberMinute, verifiedAccount, waitFor } from "./scheduling.js";
 import { Storage } from "./storage.js";
 import { cachePolicy, endpoint, header, type Response, retryAt, Transport } from "./transport.js";
 import { receiveNotifications, type NotificationHandler } from "./watch.js";
@@ -47,10 +47,13 @@ interface Session {
   identity: Identity;
   account: Account;
   controller: AbortController;
+  subscriptions?: { etag: string; items: readonly Subscription[] };
 }
 
 type Deadline = ReturnType<typeof deadline>;
 type VideoResult = VideoList | RefreshPending;
+
+class MinuteDeferred extends Error {}
 
 const MAX_TIMER_MS = 2_147_483_647;
 const ATTEMPTS = 3;
@@ -171,7 +174,8 @@ export class UtuNotiClient {
         const pacing = this.#pacingAccount ?? verifiedAccount(this.#credential);
         const pacer = pacing?.pacer ?? this.#origin;
         try {
-          response = await this.#getSafe(pacer, "/v1/me", context);
+          response = await this.#getSafe(pacer, context, () =>
+            this.#transport.request(pacer, "GET", "/v1/me", context.signal, context.expires));
         } catch (error) {
           context.signal.throwIfAborted();
           if (!this.#transport.hasKey) {
@@ -186,13 +190,13 @@ export class UtuNotiClient {
         }
         if (response.status !== 200) this.#blockIfUnauthorized(response);
         const identity = Object.freeze(this.#decode(response, models.identity));
-        const account = accountFor(JSON.stringify([identity.environment_id, identity.account_id]));
+        const account = accountFor(JSON.stringify([this.#transport.base?.origin, identity.environment_id, identity.account_id]));
         if (this.#pacingAccount !== account) this.#pacingAccount?.pacer.detach(this.#clientId);
         this.#pacingAccount = account;
         if (account.pacer !== pacer) account.pacer.inherit(pacer);
         if (this.#credential) rememberAccount(this.#credential, account);
         account.pacer.attach(this.#clientId, this.#transport.interval);
-        const session = { identity, account, controller: new AbortController() };
+        const session: Session = { identity, account, controller: new AbortController() };
         this.#session = session;
         return session;
       } finally {
@@ -228,11 +232,51 @@ export class UtuNotiClient {
     return when;
   }
 
-  async #getSafe(pacer: Pacer, path: string, context: Deadline): Promise<Response> {
+  async #awaitAccount(account: Account, context: Deadline): Promise<void> {
+    for (let notice = minuteNotice(account); notice; notice = minuteNotice(account)) {
+      context.signal.throwIfAborted();
+      if (notice.until >= context.expires) {
+        throw new UtuNotiError("LIST_RATE_LIMIT", {
+          status: 403, retry_at: new Date(notice.retryAt).toISOString(), rate_limit_scope: "account_minute",
+        });
+      }
+      await delay(notice.until - performance.now(), context.signal);
+    }
+  }
+
+  async #sendAccount(
+    account: Account, method: string, path: string, context: Deadline,
+    payload?: JsonObject, prepare?: () => string | undefined,
+  ): Promise<Response> {
+    for (;;) {
+      await this.#awaitAccount(account, context);
+      let response: Response;
+      try {
+        response = await this.#transport.request(
+          account.pacer, method, path, context.signal, context.expires, payload, () => {
+            if (minuteNotice(account)) throw new MinuteDeferred();
+            return prepare?.();
+          });
+      } catch (error) {
+        if (error instanceof MinuteDeferred) continue;
+        throw error;
+      }
+      if (response.status === 403) {
+        const problem = this.#transport.problem(response);
+        const retry = models.utcTimestamp(problem.retry_at);
+        if (problem.rate_limit_scope === "account_minute" && retry !== undefined) {
+          rememberMinute(account, retry);
+        }
+      }
+      return response;
+    }
+  }
+
+  async #getSafe(pacer: Pacer, context: Deadline, send: () => Promise<Response>): Promise<Response> {
     for (let attempt = 0; ; attempt++) {
       let error: UtuNotiError;
       try {
-        const response = await this.#transport.request(pacer, "GET", path, context.signal, context.expires);
+        const response = await send();
         if (response.status !== 503 && response.status !== 429) return response;
         error = this.#transport.problem(response);
         if (!temporary(error)) return response;
@@ -265,9 +309,8 @@ export class UtuNotiClient {
       const session = await this.#authenticate(operation.signal);
       const context = this.#sessionContext(session, operation);
       const pacer = session.account.pacer;
-      const response = method === "GET"
-        ? await this.#getSafe(pacer, path, context)
-        : await this.#transport.request(pacer, method, path, context.signal, context.expires, payload);
+      const send = () => this.#sendAccount(session.account, method, path, context, payload);
+      const response = method === "GET" ? await this.#getSafe(pacer, context, send) : await send();
       if (response.status === 429 && method !== "GET") this.#deferThrottled(pacer, this.#transport.problem(response), 0);
       context.signal.throwIfAborted();
       if (!statuses.includes(response.status)) this.#blockIfUnauthorized(response, session);
@@ -288,8 +331,35 @@ export class UtuNotiClient {
     return this.#call("POST", "/v1/channels/resolve", [200], models.channel, options, { input: input.trim() });
   }
 
-  listSubscriptions(options?: OperationOptions): Promise<readonly Subscription[]> {
-    return this.#call("GET", "/v1/subscriptions", [200], (body) => models.items(body).map(models.subscription), options);
+  async listSubscriptions(options?: OperationOptions): Promise<readonly Subscription[]> {
+    const operation = this.#operation(options);
+    try {
+      const session = await this.#authenticate(operation.signal);
+      const context = this.#sessionContext(session, operation);
+      const candidate = session.subscriptions;
+      const query = (etag?: string) =>
+        this.#sendAccount(session.account, "GET", "/v1/subscriptions", context, undefined, () => etag);
+      let response = await this.#getSafe(session.account.pacer, context, () => query(candidate?.etag));
+      if (response.status === 304 && candidate === undefined) response = await query();
+      context.signal.throwIfAborted();
+      if (response.status === 304) {
+        const validator = header(response.headers, "etag");
+        if (!candidate || (validator !== undefined && validator.replace(/^W\//, "") !== candidate.etag.replace(/^W\//, ""))) {
+          throw new UtuNotiError("PROTOCOL_ERROR", { status: 304 });
+        }
+        return candidate.items;
+      }
+      if (response.status !== 200) this.#blockIfUnauthorized(response, session);
+      const items = this.#decode(response, (body) => Object.freeze(models.items(body).map((item) =>
+        Object.freeze(models.subscription(item)))));
+      const etag = header(response.headers, "etag");
+      if (session.subscriptions === candidate) {
+        session.subscriptions = etag && ETAG.test(etag) && !this.#transport.containsKey(etag) ? { etag, items } : undefined;
+      }
+      return items;
+    } finally {
+      operation.dispose();
+    }
   }
 
   async subscribe(channelId: string, options?: OperationOptions): Promise<Subscription> {
@@ -361,6 +431,7 @@ export class UtuNotiClient {
         const { entry } = await waitFor(this.#storage.call("snapshot", key), context.signal);
         if (entry && Math.min(entry.soft, entry.hard) > Date.now()) return this.#readCached(entry, channelId);
       }
+      await this.#awaitAccount(session.account, context);
       return await this.#videoFlights.run(JSON.stringify(key), context.signal, async (sharedSignal, report) => {
         const scope = deadline(this.#timeoutMs, AbortSignal.any([
           sharedSignal, session.controller.signal, this.#lifetime.signal,
@@ -387,8 +458,8 @@ export class UtuNotiClient {
     for (;;) {
       if (account.retryAt > Date.now() && !await this.#waitUntil(account.retryAt, context)) throw limitError();
       let etag: string | undefined;
-      const send = () => this.#transport.request(account.pacer, "GET", "/v1/channels/" + key[2] + "/videos",
-        context.signal, context.expires, undefined, () => {
+      const send = () => this.#sendAccount(account, "GET", "/v1/channels/" + key[2] + "/videos",
+        context, undefined, () => {
           if (account.retryAt > Date.now()) throw limitError();
           etag = candidate && candidate.hard > Date.now() ? candidate.etag ?? undefined : undefined;
           return etag;
@@ -397,12 +468,15 @@ export class UtuNotiClient {
       try {
         response = background ? await account.backgroundSlots.run(context.signal, send) : await send();
       } catch (error) {
-        if (isError(error, "LIST_RATE_LIMIT")) continue;
+        if (error instanceof UtuNotiError && error.code === "LIST_RATE_LIMIT" &&
+            error.rate_limit_scope === undefined) continue;
         throw error;
       }
       if (response.status === 403) {
         const problem = this.#transport.problem(response);
-        if (problem.code === "LIST_RATE_LIMIT") account.retryAt = Math.max(account.retryAt, retryTime(problem, 0));
+        if (problem.code === "LIST_RATE_LIMIT" && problem.rate_limit_scope === undefined) {
+          account.retryAt = Math.max(account.retryAt, retryTime(problem, 0));
+        }
       }
       return { response, etag };
     }
@@ -448,7 +522,8 @@ export class UtuNotiClient {
         } else {
           const error = this.#transport.problem(response);
           if (response.status === 401) this.#invalidate(session, error);
-          if (error.status === 403 && error.code === "LIST_RATE_LIMIT" && error.retry_at === undefined) {
+          if (error.status === 403 && error.code === "LIST_RATE_LIMIT" &&
+              error.rate_limit_scope === undefined && error.retry_at === undefined) {
             throw new UtuNotiError(error.code, {
               status: error.status, retry_at: new Date(session.account.retryAt).toISOString(),
             });

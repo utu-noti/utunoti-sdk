@@ -7,21 +7,33 @@ import (
 	"time"
 )
 
+type requestScope uint8
+
+const (
+	transportOnly requestScope = iota
+	accountRequest
+	videoListRequest
+)
+
+const accountMinuteScope = "account_minute"
+
 // A gate advances only after a sender actually acquires it, so cancellation and
 // time spent idle cannot accumulate permissions for a burst.
 type gate struct {
-	mu         sync.Mutex
-	next       time.Time
-	last       time.Time
-	blocked    time.Time
-	listUntil  time.Time
-	listRetry  time.Time
-	background int
-	changed    chan struct{}
-	forward    *gate
+	mu          sync.Mutex
+	next        time.Time
+	last        time.Time
+	blocked     time.Time
+	listUntil   time.Time
+	listRetry   time.Time
+	minuteUntil time.Time
+	minuteRetry time.Time
+	background  int
+	changed     chan struct{}
+	forward     *gate
 }
 
-func (g *gate) wait(ctx context.Context, interval time.Duration, list, background bool) (func(), error) {
+func (g *gate) wait(ctx context.Context, interval time.Duration, scope requestScope, background bool) (func(), error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -29,16 +41,15 @@ func (g *gate) wait(ctx context.Context, interval time.Duration, list, backgroun
 		g.mu.Lock()
 		if target := g.forward; target != nil {
 			g.mu.Unlock()
-			return target.wait(ctx, interval, list, background)
+			return target.wait(ctx, interval, scope, background)
 		}
 		now := time.Now()
 		until := later(later(g.next, g.last.Add(interval)), g.blocked)
-		if list && g.listUntil.After(now) {
-			until = later(until, g.listUntil)
-			if deadline, ok := ctx.Deadline(); ok && !g.listUntil.Before(deadline) {
-				retry := g.listRetry
+		if throttled := g.limit(scope, now); throttled.err != nil {
+			until = later(until, throttled.until)
+			if deadline, ok := ctx.Deadline(); ok && !throttled.until.Before(deadline) {
 				g.mu.Unlock()
-				return nil, &Error{Code: "LIST_RATE_LIMIT", Status: 403, RetryAt: retry}
+				return nil, throttled.err
 			}
 		}
 		slot := !background || g.background < 2
@@ -75,12 +86,19 @@ func (g *gate) wait(ctx context.Context, interval time.Duration, list, backgroun
 	}
 }
 
-func (g *gate) listLimit() delayNotice {
+func (g *gate) videoLimit() delayNotice {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.listUntil.After(time.Now()) {
-		err := &Error{Code: "LIST_RATE_LIMIT", Status: 403, RetryAt: g.listRetry}
-		return delayNotice{err, g.listUntil}
+	return g.limit(videoListRequest, time.Now())
+}
+
+func (g *gate) limit(scope requestScope, now time.Time) delayNotice {
+	if scope == videoListRequest && g.listUntil.After(later(now, g.minuteUntil)) {
+		return delayNotice{&Error{Code: "LIST_RATE_LIMIT", Status: 403, RetryAt: g.listRetry}, g.listUntil}
+	}
+	if scope != transportOnly && g.minuteUntil.After(now) {
+		err := &Error{Code: "LIST_RATE_LIMIT", Status: 403, RetryAt: g.minuteRetry, RateLimitScope: accountMinuteScope}
+		return delayNotice{err, g.minuteUntil}
 	}
 	return delayNotice{}
 }
@@ -99,18 +117,25 @@ func (g *gate) release() {
 	g.notify()
 }
 
-func (g *gate) deferUntil(when, retry time.Time) {
+func (g *gate) deferUntil(scope requestScope, when, retry time.Time) {
 	g.mu.Lock()
 	if target := g.forward; target != nil {
 		g.mu.Unlock()
-		target.deferUntil(when, retry)
+		target.deferUntil(scope, when, retry)
 		return
 	}
 	defer g.mu.Unlock()
-	if retry.IsZero() {
+	switch scope {
+	case transportOnly:
 		g.blocked = later(g.blocked, when)
-	} else if when.After(g.listUntil) {
-		g.listUntil, g.listRetry = when, retry
+	case accountRequest:
+		if when.After(g.minuteUntil) {
+			g.minuteUntil, g.minuteRetry = when, retry
+		}
+	case videoListRequest:
+		if when.After(g.listUntil) {
+			g.listUntil, g.listRetry = when, retry
+		}
 	}
 	g.notify()
 }
@@ -144,8 +169,8 @@ type accountState struct {
 var gates = struct {
 	sync.Mutex
 	bootstrap map[string]*gate
-	accounts  map[[2]string]*accountState
-}{bootstrap: make(map[string]*gate), accounts: make(map[[2]string]*accountState)}
+	accounts  map[[3]string]*accountState
+}{bootstrap: make(map[string]*gate), accounts: make(map[[3]string]*accountState)}
 
 func bootstrapGate(key string) *gate {
 	gates.Lock()
@@ -158,10 +183,10 @@ func bootstrapGate(key string) *gate {
 	return g
 }
 
-func verifiedAccount(identity Identity) *accountState {
+func verifiedAccount(origin string, identity Identity) *accountState {
 	gates.Lock()
 	defer gates.Unlock()
-	key := [2]string{identity.EnvironmentID, identity.AccountID}
+	key := [3]string{origin, identity.EnvironmentID, identity.AccountID}
 	state := gates.accounts[key]
 	if state == nil {
 		state = &accountState{}

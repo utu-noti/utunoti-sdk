@@ -1,6 +1,6 @@
 # utu-noti Go SDK
 
-Use Go 1.22 or later to look up your account, video list quota, channels, and subscriptions, and receive notifications over WebSocket. The module path is `github.com/utu-noti/utunoti-sdk/go`. Run `go test ./...` from this directory. Install the public module with `go get github.com/utu-noti/utunoti-sdk/go@v0.3.1`.
+Use Go 1.22 or later to look up your account, video list quota, channels, and subscriptions, and receive notifications over WebSocket. The module path is `github.com/utu-noti/utunoti-sdk/go`. Run `go test ./...` from this directory. Install the public module with `go get github.com/utu-noti/utunoti-sdk/go@v0.3.2`.
 
 ## Connecting
 
@@ -38,6 +38,8 @@ fmt.Println(len(list.Items))
 ## Rate limiting and local state
 
 - The default rate is four requests per second, with at least 250 ms between requests. This applies to initial authentication, REST reads and writes, retries, and WebSocket handshakes. In one Go process, SDK clients for the same verified environment and account share a dispatch schedule. New credentials are associated with that schedule after `Me` verifies them. The service enforces quotas across processes.
+- `ListSubscriptions` checks the service each time, using a private ETag and an in-memory snapshot for the verified credential. A 304 response reuses the snapshot. Both 200 and 304 use one of the account's 10 requests per rolling 60 seconds and leave the video-list quota unchanged.
+- `RequestsPerSecond` paces request starts on the client. The rolling minute limit applies across the account's API keys and applicable MCP operations. When a 403 `LIST_RATE_LIMIT` reports `RateLimitScope` as `account_minute`, eligible requests share its cooldown. An operation with too little time left returns the limit and its retry time. The video-list quota has a separate reset time. A watch keeps its WebSocket active while snapshot requests wait for the account's retry time.
 - Use `context.Context` for cancellation and deadlines. Queue time counts toward the operation deadline. The defaults are 30 seconds per operation and five seconds to connect. Video list requests allow up to three attempts and respect `Retry-After` and `retry_at`. `Follow` and `Unfollow` do not retry automatically.
 - Video cache entries are scoped by environment, account, and channel. Use cached data until soft expiry, revalidate with an `ETag` after soft expiry, and remove the body at hard expiry. Concurrent video list calls on the same client share in-flight work. Canceling one call leaves other callers waiting for the same result.
 - `Watch(ctx, handler)` delivers video events in order. After the handler succeeds, the SDK saves the cursor and event ID and sends an ACK. Use the event ID to deduplicate external side effects. List changes mark cached results for revalidation. If the replay window expires, the SDK uses the subscription list to rebuild the video lists. A cache directory permits one consumer per notification stream.

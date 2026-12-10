@@ -22,6 +22,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
 import java.util.function.Consumer;
 
 import static com.utunoti.sdk.Models.*;
@@ -45,6 +47,8 @@ public final class UtuNotiClient implements AutoCloseable {
         final Identity id;
         final Gate gate;
         volatile UtuNotiException revoked;
+        final ReentrantLock subscriptionLock = new ReentrantLock();
+        SubscriptionSnapshot subscriptions;
 
         Authorization(Identity id, Gate gate) {
             this.id = id;
@@ -52,9 +56,12 @@ public final class UtuNotiClient implements AutoCloseable {
         }
     }
 
+    private record SubscriptionSnapshot(String etag, List<Subscription> items) {}
+
     record VideoKey(Authorization auth, String channel) {}
     record EventSelection(String resumeCursor, Map<String, Long> enabledAfter) {}
 
+    private static final Pattern PRIVATE_ETAG = Pattern.compile("(?:W/)?\"[!#-~]*\"");
     private static final int MAX_CATALOG_CURSOR_LENGTH = 12 * 1024;
     private static final String DEFAULT_CONSUMER = "default";
 
@@ -238,10 +245,51 @@ public final class UtuNotiClient implements AutoCloseable {
     }
 
     public List<Subscription> listSubscriptions() throws UtuNotiException, InterruptedException {
-        var body = body(call(Budget.start(timeout), "GET", "/v1/subscriptions", null, 200));
-        var list = new ArrayList<Subscription>();
-        for (JsonNode item : Wire.items(body, 200)) list.add(Wire.subscription(item, 200));
-        return List.copyOf(list);
+        Budget budget = Budget.start(timeout);
+        return subscriptions(budget, verified(budget));
+    }
+
+    List<Subscription> subscriptions(Budget budget, Authorization auth)
+            throws UtuNotiException, InterruptedException {
+        if (!auth.subscriptionLock.tryLock(budget.remaining(), TimeUnit.NANOSECONDS)) {
+            throw new UtuNotiException("TIMEOUT");
+        }
+        try {
+            check(auth);
+            SubscriptionSnapshot snapshot = auth.subscriptions;
+            String etag = snapshot == null ? null : snapshot.etag;
+            Rest.Response response = subscriptionRequest(budget, auth, etag);
+            if (response.status() == 304) {
+                String returned = response.header("etag");
+                if (snapshot != null && (returned == null || weakTag(returned).equals(weakTag(etag)))) {
+                    return snapshot.items;
+                }
+                response = subscriptionRequest(budget, auth, null);
+            }
+            if (response.status() == 304) throw Wire.protocol(304);
+            if (response.status() != 200) throw reject(auth, rest.problem(response));
+            var list = new ArrayList<Subscription>();
+            for (JsonNode item : Wire.items(body(response), 200)) list.add(Wire.subscription(item, 200));
+            List<Subscription> items = List.copyOf(list);
+            etag = response.header("etag");
+            auth.subscriptions = etag != null && PRIVATE_ETAG.matcher(etag).matches() && !Wire.hasKey(etag, key)
+                    ? new SubscriptionSnapshot(etag, items) : null;
+            return items;
+        } finally {
+            auth.subscriptionLock.unlock();
+        }
+    }
+
+    private Rest.Response subscriptionRequest(Budget budget, Authorization auth, String etag)
+            throws UtuNotiException, InterruptedException {
+        Rest.Response response = rest.send(budget, auth.gate, false, false,
+                "GET", "/v1/subscriptions", null, null, etag);
+        check(auth);
+        return response;
+    }
+
+    private static String weakTag(String etag) {
+        return etag.startsWith("W/") ? etag.substring(2) : etag;
     }
 
     public Subscription follow(String channel) throws UtuNotiException, InterruptedException {
@@ -377,7 +425,8 @@ public final class UtuNotiClient implements AutoCloseable {
                     }
                     default -> {
                         UtuNotiException problem = reject(auth, rest.problem(response));
-                        if (problem.status() == 403 && problem.code().equals("LIST_RATE_LIMIT")) {
+                        if (problem.status() == 403 && problem.code().equals("LIST_RATE_LIMIT")
+                                && !"account_minute".equals(problem.rateLimitScope())) {
                             if (problem.retryAt() == null) problem = new UtuNotiException(problem.code(), 403,
                                     Instant.now().plusNanos(backoff(0)), null);
                             auth.gate.deferList(problem);

@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use reqwest::Method;
+use reqwest::header::ETAG;
+use reqwest::{Method, Request};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -75,11 +76,18 @@ struct Session {
     identity: Identity,
     account: Arc<Account>,
     revoked: CancellationToken,
+    subscriptions: tokio::sync::Mutex<Option<SubscriptionSnapshot>>,
+}
+
+struct SubscriptionSnapshot {
+    etag: String,
+    items: Vec<Subscription>,
 }
 
 struct Account {
     pacer: Pacer,
     list_retry: Mutex<Option<DateTime<Utc>>>,
+    minute_retry: Mutex<Option<DateTime<Utc>>>,
     background: Semaphore,
 }
 
@@ -88,6 +96,7 @@ impl Default for Account {
         Self {
             pacer: Pacer::default(),
             list_retry: Mutex::new(None),
+            minute_retry: Mutex::new(None),
             background: Semaphore::new(2),
         }
     }
@@ -95,8 +104,22 @@ impl Default for Account {
 
 type AccountKey = (String, String);
 
-static ACCOUNTS: OnceLock<Mutex<HashMap<AccountKey, Weak<Account>>>> = OnceLock::new();
+static ACCOUNTS: OnceLock<Mutex<HashMap<AccountKey, Arc<Account>>>> = OnceLock::new();
 static BOOTSTRAP: OnceLock<Mutex<HashMap<[u8; 32], Weak<Pacer>>>> = OnceLock::new();
+
+fn shared_account(key: AccountKey) -> Arc<Account> {
+    let mut table = ACCOUNTS.get_or_init(Mutex::default).lock().unwrap();
+    let now = Utc::now();
+    table.retain(|_, account| {
+        Arc::strong_count(account) > 1
+            || account
+                .minute_retry
+                .lock()
+                .unwrap()
+                .is_some_and(|retry| retry > now)
+    });
+    table.entry(key).or_default().clone()
+}
 
 fn shared<K: Eq + std::hash::Hash, V: Default>(
     table: &OnceLock<Mutex<HashMap<K, Weak<V>>>>,
@@ -271,14 +294,47 @@ impl Client {
     }
 
     pub async fn list_subscriptions(&self) -> Result<Vec<Subscription>> {
-        let response = self
-            .call(Method::GET, "/v1/subscriptions", None, &[200])
-            .await?;
+        let deadline = self.deadline();
+        let session = self.session(deadline).await?;
+        self.subscriptions(&session, deadline).await
+    }
+
+    async fn subscriptions(
+        &self,
+        session: &Arc<Session>,
+        deadline: Instant,
+    ) -> Result<Vec<Subscription>> {
         #[derive(Deserialize)]
         struct Items {
             items: Vec<Subscription>,
         }
-        let result: Items = self.0.transport.decode(&response)?;
+
+        let mut snapshot = timeout_at(deadline, session.subscriptions.lock())
+            .await
+            .map_err(|_| Error::timeout())?;
+        let transport = &self.0.transport;
+        let path = "/v1/subscriptions";
+        let etag = snapshot.as_ref().map(|cached| cached.etag.as_str());
+        let request = transport.build_request(Method::GET, path, None, etag)?;
+        let mut response = self
+            .call_session(session, request, deadline, &[200, 304])
+            .await?;
+        if response.status == 304 {
+            if let Some(cached) = snapshot.as_ref()
+                && response.headers.get(ETAG).is_none_or(|value| {
+                    value.to_str().is_ok_and(|value| {
+                        transport::weak_validator(value) == transport::weak_validator(&cached.etag)
+                    })
+                })
+            {
+                return Ok(cached.items.clone());
+            }
+            let request = transport.build_request(Method::GET, path, None, None)?;
+            response = self
+                .call_session(session, request, deadline, &[200])
+                .await?;
+        }
+        let result: Items = transport.decode(&response)?;
         if result
             .items
             .iter()
@@ -286,6 +342,15 @@ impl Client {
         {
             return Err(Error::protocol(response.status));
         }
+        *snapshot = response
+            .headers
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok())
+            .filter(|etag| transport::valid_etag(etag) && !transport.contains_key(etag))
+            .map(|etag| SubscriptionSnapshot {
+                etag: etag.to_owned(),
+                items: result.items.clone(),
+            });
         Ok(result.items)
     }
 
@@ -353,9 +418,11 @@ impl Client {
             .as_ref()
             .map(|account| &account.pacer)
             .unwrap_or(&self.0.bootstrap);
-        let response = self
-            .query(Method::GET, "/v1/me", None, pacer, self.deadline())
-            .await;
+        let request = self
+            .0
+            .transport
+            .build_request(Method::GET, "/v1/me", None, None)?;
+        let response = self.query(request, pacer, self.deadline(), None).await;
         if self.0.transport.authorization.is_none()
             && !matches!(&response, Ok(response) if response.status == 401)
         {
@@ -376,13 +443,14 @@ impl Client {
         {
             return Err(Error::protocol(response.status));
         }
-        let account = shared(&ACCOUNTS, identity.account());
+        let account = shared_account(identity.account());
         account.pacer.inherit(pacer);
         let mut auth = self.0.auth.lock().unwrap();
         let session = Arc::new(Session {
             identity,
             account: account.clone(),
             revoked: CancellationToken::new(),
+            subscriptions: tokio::sync::Mutex::new(None),
         });
         auth.previous_account = Some(account);
         auth.current = Some(Arc::clone(&session));
@@ -410,13 +478,25 @@ impl Client {
     ) -> Result<Response> {
         let deadline = self.deadline();
         let session = self.session(deadline).await?;
+        let request = self.0.transport.build_request(method, path, body, None)?;
+        self.call_session(&session, request, deadline, expected)
+            .await
+    }
+
+    async fn call_session(
+        &self,
+        session: &Arc<Session>,
+        request: Request,
+        deadline: Instant,
+        expected: &[u16],
+    ) -> Result<Response> {
         let response = tokio::select! {
             biased;
             _ = session.revoked.cancelled() => return Err(revoked()),
-            response = self.query(method, path, body, &session.account.pacer, deadline) => response?,
+            response = self.query(request, &session.account.pacer, deadline, Some(session)) => response?,
         };
         if !expected.contains(&response.status) {
-            return Err(self.problem(&response, &session));
+            return Err(self.problem(&response, session));
         }
         session.guard()?;
         Ok(response)
@@ -424,6 +504,12 @@ impl Client {
 
     fn problem(&self, response: &Response, session: &Arc<Session>) -> Error {
         let error = self.0.transport.problem(response);
+        if response.account_minute_limited(&error)
+            && let Some(retry_at) = error.retry_at
+        {
+            let mut retry = session.account.minute_retry.lock().unwrap();
+            *retry = (*retry).max(Some(retry_at));
+        }
         if response.status == 401 {
             self.invalidate(session);
         }
@@ -432,17 +518,26 @@ impl Client {
 
     async fn query(
         &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
+        request: Request,
         pacer: &Pacer,
         deadline: Instant,
+        session: Option<&Session>,
     ) -> Result<Response> {
         let transport = &self.0.transport;
-        let attempts = if method == Method::GET { 3 } else { 1 };
+        let attempts = if request.method() == Method::GET {
+            3
+        } else {
+            1
+        };
         for attempt in 0..attempts {
-            let request = transport.build_request(method.clone(), path, body.clone(), None)?;
-            let result = match pacer.acquire(transport.interval, deadline).await {
+            let request = request
+                .try_clone()
+                .ok_or_else(|| Error::new("INVALID_ARGUMENT"))?;
+            let allowed = match session {
+                Some(session) => session.acquire(transport.interval, deadline).await,
+                None => pacer.acquire(transport.interval, deadline).await,
+            };
+            let result = match allowed {
                 Ok(()) => transport.send(request, deadline).await,
                 Err(error) => Err(error),
             };
@@ -470,6 +565,39 @@ impl Client {
 }
 
 impl Session {
+    async fn acquire(&self, interval: Duration, deadline: Instant) -> Result<()> {
+        loop {
+            if let Err(error) = self.check_minute_gate() {
+                if !wait(retry_delay(error.retry_at.unwrap()), deadline).await {
+                    return Err(error);
+                }
+                continue;
+            }
+            match self
+                .account
+                .pacer
+                .acquire_checked(interval, deadline, || {
+                    self.guard()?;
+                    self.check_minute_gate()
+                })
+                .await
+            {
+                Err(error) if error.code == "LIST_RATE_LIMIT" => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn check_minute_gate(&self) -> Result<()> {
+        let retry = *self.account.minute_retry.lock().unwrap();
+        if let Some(retry_at) = retry.filter(|retry| *retry > Utc::now()) {
+            let mut error = Error::new("LIST_RATE_LIMIT").status(403);
+            error.retry_at = Some(retry_at);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn guard(&self) -> Result<()> {
         if self.revoked.is_cancelled() {
             return Err(revoked());

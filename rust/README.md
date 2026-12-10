@@ -40,6 +40,14 @@ client.watch(|event| async move {
 }).await?;
 ```
 
+### Account limits and followed channels
+
+The service allows up to 10 rate-limited requests per account in any rolling 60 seconds. SDK keys and MCP operations that use this account limit share it. The requests-per-second setting controls local transport pacing. Video retrieval has its own quota.
+
+After verifying the service environment and account, the SDK shares an account minute cooldown across clients in the same process. A rate-limited REST request waits if its deadline allows. Otherwise it returns `LIST_RATE_LIMIT` with the service's `retry_at`. Video quota retries apply only to video retrieval. HTTP event recovery and snapshot rebuild requests can wait for the account minute limit. WebSocket handshakes, automatic replay, and acknowledgements sent over the socket follow their existing rules.
+
+Each call to `list_subscriptions()` checks with the service after verifying the credential. The SDK uses a private ETag and reuses its stored body when the service confirms it with 304. A 200 refreshes the list, including changes made by another client. Both responses use one request from the minute limit and leave the video quota unchanged.
+
 ## Paged video catalogs
 
 Start with `client.get_video_page(channel_id, None).await`. Each page contains up to 50 available videos. Save the first page's `change_cursor` and pass each `next_cursor` to `get_video_page(channel_id, Some(cursor))` until it is absent.

@@ -203,6 +203,7 @@ class Transport:
     async def request(
         self, method: str, path: str, *, timeout: float,
         payload: dict | None = None, etag: str | None = None, query: dict[str, str] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Response:
         headers = self.headers()
         if etag is not None:
@@ -213,6 +214,8 @@ class Transport:
         try:
             async with asyncio.timeout(timeout):
                 await self._pace()
+                if before_send is not None:
+                    before_send()
                 sent = self.clock()
                 async with self._session().request(
                     method, url, headers=headers, json=payload,
@@ -233,7 +236,7 @@ class Transport:
             code = "HTTP_ERROR"
         if response.status == 401 and code == "HTTP_ERROR":
             code = "API_KEY_REQUIRED" if self.api_key is None else "INVALID_API_KEY"
-        retry = retry_after(response.headers, body, self.clock())
+        retry = retry_after(response.headers, body, response.received)
         signup = self.signup if code == "API_KEY_REQUIRED" else None
         if code == "API_KEY_REQUIRED" and isinstance(body.get("registration_url"), str):
             raw_url = body["registration_url"]
@@ -246,6 +249,10 @@ class Transport:
             code, status=response.status,
             retry_at=as_utc(retry) if retry is not None else None,
             registration_url=signup,
+            rate_limit_scope=(
+                "account_minute" if response.status == 403 and code == "LIST_RATE_LIMIT"
+                and body.get("rate_limit_scope") == "account_minute" else None
+            ),
         )
 
     async def websocket(self, max_message: int) -> aiohttp.ClientWebSocketResponse:

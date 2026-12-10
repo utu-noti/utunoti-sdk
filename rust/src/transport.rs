@@ -177,7 +177,14 @@ impl Transport {
                 _ => "HTTP_ERROR",
             });
         let mut error = Error::new(code).status(response.status);
-        error.retry_at = response.retry_at(&body);
+        error.retry_at = if response.account_minute_limited(&error) {
+            body.get("retry_at")
+                .and_then(Value::as_str)
+                .and_then(timestamp)
+        } else {
+            None
+        }
+        .or_else(|| response.retry_at(&body));
         if code == "API_KEY_REQUIRED" {
             error.registration_url = body
                 .get("registration_url")
@@ -192,6 +199,16 @@ impl Transport {
 }
 
 impl Response {
+    pub(crate) fn account_minute_limited(&self, error: &Error) -> bool {
+        error.status == Some(403)
+            && error.code == "LIST_RATE_LIMIT"
+            && self.value().and_then(|body| {
+                body.get("rate_limit_scope")
+                    .and_then(Value::as_str)
+                    .map(|scope| scope == "account_minute")
+            }) == Some(true)
+    }
+
     pub(crate) fn value(&self) -> Option<Value> {
         serde_json::from_slice(&self.body)
             .ok()
@@ -296,4 +313,15 @@ fn valid_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub(crate) fn weak_validator(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag)
+}
+
+pub(crate) fn valid_etag(etag: &str) -> bool {
+    weak_validator(etag)
+        .strip_prefix('"')
+        .and_then(|etag| etag.strip_suffix('"'))
+        .is_some_and(|etag| etag.bytes().all(|byte| matches!(byte, 0x21 | 0x23..=0x7e)))
 }

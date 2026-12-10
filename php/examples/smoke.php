@@ -14,6 +14,26 @@ function verify(bool $condition, string $message): void
     }
 }
 
+function checkSubscriptionContract(Client $client, string $channel): void
+{
+    verify($client->listSubscriptions() === [], 'empty subscriptions');
+    verify($client->listSubscriptions() === [], 'revalidated subscriptions');
+    verify(array_column($client->listSubscriptions(), 'channel_id') === [$channel], 'external follow');
+    $retryAt = null;
+    for ($attempt = 0; $attempt < 2; $attempt++) {
+        try {
+            $client->listSubscriptions();
+        } catch (ApiError $error) {
+            verify($error->status === 403 && $error->errorCode === 'LIST_RATE_LIMIT', 'account-minute limit');
+            verify($error->retryAt > microtime(true), 'future retry time');
+            verify($retryAt === null || $error->retryAt === $retryAt, 'reused retry time');
+            $retryAt = $error->retryAt;
+            continue;
+        }
+        throw new RuntimeException('expected a retryable account-minute limit');
+    }
+}
+
 try {
     $channel = getenv('UTUNOTI_SMOKE_CHANNEL') ?: '';
     $client = new Client(
@@ -22,11 +42,16 @@ try {
         getenv('UTUNOTI_CACHE_DIR') ?: sys_get_temp_dir() . '/utunoti-php',
         (float)(getenv('UTUNOTI_REQUESTS_PER_SECOND') ?: 4),
     );
+    if (getenv('UTUNOTI_SMOKE_SUBSCRIPTION_CONTRACT') === '1') {
+        checkSubscriptionContract($client, $channel);
+        return;
+    }
     $identity = $client->me();
     $before = $client->getAccountQuota();
     verify($client->resolveChannel($channel)['channel_id'] === $channel, 'resolve');
     verify($client->subscribe($channel)['channel_id'] === $channel, 'subscribe');
-    for ($i = 0; $i < 6; $i++) {
+    $reads = getenv('UTUNOTI_SMOKE_REAL_CORE') === '1' ? 2 : 6;
+    for ($i = 0; $i < $reads; $i++) {
         verify($client->listSubscriptions()[0]['channel_id'] === $channel, 'subscriptions');
     }
     $videos = $client->getVideos($channel);

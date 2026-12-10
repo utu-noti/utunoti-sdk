@@ -476,6 +476,122 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
                 await self.stop(task)
         self.assertEqual(callbacks, ["same-event-id"] * 4)
 
+    async def test_reconnect_and_ws_ack_during_active_rest_cooldown(self):
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=55)
+        resumes, acknowledgements, seen = [], [], []
+        done = asyncio.Event()
+
+        async def quota(_request):
+            return web.json_response({
+                "code": "LIST_RATE_LIMIT", "rate_limit_scope": "account_minute",
+                "retry_at": retry_at.isoformat(),
+            }, status=403)
+
+        async def websocket(request):
+            ws, message = await accept(request)
+            resumes.append(message)
+            await ws.send_json(ready(message.get("cursor") or "start"))
+            await ws.send_json(envelope("event-1", "publish-1"))
+            acknowledgements.append(await within(ws.receive_json()))
+            if len(resumes) == 1:
+                await ws.close()
+            else:
+                await ws.send_json(envelope("event-2", "update-2", "video.updated"))
+                acknowledgements.append(await within(ws.receive_json()))
+                done.set()
+                await ws.receive()
+            return ws
+
+        async def handler(event):
+            seen.append(event.event_id)
+
+        base = await self.service(websocket, routes=(("GET", "/v1/usage", quota),))
+        async with self.client(base, requests_per_second=100) as client:
+            with self.assertRaises(UtuNotiError) as limited:
+                await client.get_account_quota()
+            self.assertEqual(limited.exception.rate_limit_scope, "account_minute")
+            task = self.watch(client, handler)
+            await within(done.wait())
+            await self.stop(task)
+        self.assertEqual(resumes, [resume(None), resume("event-1")])
+        self.assertEqual(acknowledgements, [ack("event-1"), ack("event-1"), ack("event-2")])
+        self.assertEqual(seen, ["publish-1", "update-2"])
+        self.assertLess(datetime.now(timezone.utc), retry_at)
+
+    async def test_rebuild_resumes_from_anchor_and_keeps_completed_snapshots_after_rate_limit(self):
+        second = "UC" + "x" * 22
+        snapshot_channels = [CHANNEL, second]
+        resumes, acknowledgements, fetched, seen = [], [], [], []
+        list_calls = 0
+        retry_at = None
+        done = asyncio.Event()
+        limited = asyncio.Event()
+
+        async def list_subscriptions(_request):
+            nonlocal list_calls
+            list_calls += 1
+            return web.json_response({"items": [{
+                "channel_id": channel_id, "title": channel_id, "subscribed_at": OBSERVED,
+            } for channel_id in snapshot_channels]})
+
+        async def list_videos(request):
+            nonlocal retry_at
+            channel_id = request.match_info["channel_id"]
+            fetched.append(channel_id)
+            if channel_id == second:
+                if retry_at is None:
+                    await asyncio.sleep(0.1)
+                    retry_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+                    limited.set()
+                    return web.json_response({
+                        "code": "LIST_RATE_LIMIT", "rate_limit_scope": "account_minute",
+                        "retry_at": retry_at.isoformat(),
+                    }, status=403)
+                self.assertGreaterEqual(datetime.now(timezone.utc), retry_at)
+            return videos(channel_id=channel_id)
+
+        async def websocket(request):
+            ws, message = await accept(request, autoping=False)
+            resumes.append(message)
+            if len(resumes) == 1:
+                await ws.send_json({"type": "resume_unavailable"})
+                await ws.close()
+            else:
+                await ws.send_json(ready("rebuild"))
+                await ws.send_json(envelope("event", "publish"))
+                await ws.send_json(envelope("duplicate", "publish"))
+                if len(resumes) == 2:
+                    await within(limited.wait())
+                    await ws.ping(b"during-minute-wait")
+                    pong = await within(ws.receive())
+                    self.assertEqual((pong.type, pong.data), (WSMsgType.PONG, b"during-minute-wait"))
+                    await ws.close()
+                    return ws
+                self.assertLess(datetime.now(timezone.utc), retry_at)
+                async for frame in ws:
+                    if frame.type != WSMsgType.TEXT:
+                        break
+                    body = json.loads(frame.data)
+                    acknowledgements.append(body)
+                    if body == ack("duplicate"):
+                        done.set()
+                        break
+            return ws
+
+        async def handler(event):
+            seen.append(event.event_id)
+
+        base = await self.service(websocket, list_subs=list_subscriptions, list_videos=list_videos)
+        async with self.client(base, requests_per_second=100) as client:
+            task = self.watch(client, handler)
+            await within(done.wait())
+            await self.stop(task)
+        self.assertEqual(resumes, [resume(None), resume(None), resume("rebuild")])
+        self.assertEqual(fetched, [CHANNEL, second, second])
+        self.assertEqual(list_calls, 1)
+        self.assertEqual(acknowledgements, [ack("event"), ack("duplicate")])
+        self.assertEqual(seen, ["publish"])
+
     async def test_expired_cursor_rebuilds_before_releasing_buffered_events(self):
         messages, handled, confirmations = [], [], []
         seed_ack = asyncio.Event()

@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt, TryStreamExt, stream};
+use futures_util::{SinkExt, StreamExt, stream};
 use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +39,12 @@ struct WatchHooks<F, O> {
     handler: F,
     observer: O,
     selection: Option<EventSelection>,
+    rebuild: Option<Rebuild>,
+}
+
+struct Rebuild {
+    anchor: String,
+    pending: Option<VecDeque<String>>,
 }
 
 const QUEUE_EVENTS: usize = 1000;
@@ -169,6 +176,7 @@ impl Client {
                 handler,
                 observer,
                 selection,
+                rebuild: None,
             };
             self.watch_loop(&session, &stream, &mut hooks).await
         };
@@ -210,8 +218,6 @@ impl Client {
             }
             let retryable = error.retryable()
                 || error.code == "WS_CONNECTION_LIMIT"
-                || error.code == "LIST_RATE_LIMIT"
-                || error.code == "LIST_REFRESH_PENDING"
                 || (error.status == Some(403) && error.retry_at.is_some());
             if !retryable {
                 return Err(error);
@@ -319,6 +325,7 @@ impl Client {
             .map_err(|_| Error::timeout())??;
         let anchor = match frame {
             Frame::ResumeUnavailable => {
+                hooks.rebuild = None;
                 (hooks.observer)(WatchStatus::ResumeUnavailable);
                 stream
                     .set(StreamState {
@@ -417,7 +424,7 @@ impl Client {
         O: FnMut(WatchStatus<'_>),
     {
         if let Some(anchor) = anchor {
-            self.rebuild(session).await?;
+            self.rebuild(session, &anchor, &mut hooks.rebuild).await?;
             session.guard()?;
             stream
                 .set(StreamState {
@@ -425,6 +432,7 @@ impl Client {
                     ..StreamState::default()
                 })
                 .await?;
+            hooks.rebuild = None;
         }
         while let Some(Queued {
             cursor,
@@ -475,28 +483,70 @@ impl Client {
         Err(network())
     }
 
-    async fn rebuild(&self, session: &Arc<Session>) -> Result<()> {
-        sleep(Duration::from_secs_f64(rand::random::<f64>() * 5.0)).await;
-        let subscriptions = self.list_subscriptions().await?;
-        session.guard()?;
-        stream::iter(subscriptions)
-            .map(|subscription| async move {
-                match self
-                    .videos(session, &subscription.channel_id, true, self.deadline())
-                    .await?
-                {
-                    Videos::Ready(_) => Ok(()),
-                    Videos::Pending(pending) => {
-                        let mut error = Error::new("LIST_REFRESH_PENDING").status(202);
-                        error.retry_at = Some(pending.retry_at);
-                        Err(error)
-                    }
+    async fn rebuild(
+        &self,
+        session: &Arc<Session>,
+        anchor: &str,
+        progress: &mut Option<Rebuild>,
+    ) -> Result<()> {
+        if progress
+            .as_ref()
+            .is_none_or(|current| current.anchor != anchor)
+        {
+            *progress = Some(Rebuild {
+                anchor: anchor.to_owned(),
+                pending: None,
+            });
+            sleep(Duration::from_secs_f64(rand::random::<f64>() * 5.0)).await;
+        }
+        let progress = progress.as_mut().unwrap();
+        while progress.pending.is_none() {
+            match self.subscriptions(session, self.deadline()).await {
+                Ok(subscriptions) => {
+                    progress.pending = Some(
+                        subscriptions
+                            .into_iter()
+                            .map(|item| item.channel_id)
+                            .collect(),
+                    );
                 }
-            })
-            .buffer_unordered(2)
-            .try_collect::<Vec<_>>()
-            .await?;
+                Err(error) => sleep(rebuild_delay(error)?).await,
+            }
+        }
+        let pending = progress.pending.as_mut().unwrap();
+        while !pending.is_empty() {
+            let batch: Vec<_> = pending.iter().take(2).cloned().collect();
+            let mut requests = stream::iter(batch)
+                .map(|channel| async move {
+                    let result = self.rebuild_channel(session, &channel).await;
+                    (channel, result)
+                })
+                .buffer_unordered(2);
+            let mut delay = None;
+            while let Some((channel, result)) = requests.next().await {
+                match result {
+                    Ok(()) => pending.retain(|item| item != &channel),
+                    Err(error) => delay = delay.max(Some(rebuild_delay(error)?)),
+                }
+            }
+            if let Some(delay) = delay {
+                sleep(delay).await;
+            }
+        }
         Ok(())
+    }
+
+    async fn rebuild_channel(&self, session: &Arc<Session>, channel: &str) -> Result<()> {
+        match self.videos(session, channel, true, self.deadline()).await {
+            Ok(Videos::Ready(_)) => Ok(()),
+            Ok(Videos::Pending(pending)) => {
+                let mut error = Error::new("LIST_REFRESH_PENDING").status(202);
+                error.retry_at = Some(pending.retry_at);
+                Err(error)
+            }
+            Err(error) if error.code == "CHANNEL_NOT_FOUND" => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn frame(&self, writer: &Writer, reader: &mut Reader) -> Result<(Frame, usize)> {
@@ -533,6 +583,20 @@ impl Client {
             }
         }
     }
+}
+
+fn rebuild_delay(error: Error) -> Result<Duration> {
+    if matches!(
+        error.code.as_str(),
+        "LIST_RATE_LIMIT" | "LIST_REFRESH_PENDING"
+    ) {
+        return Ok(error
+            .retry_at
+            .map(retry_delay)
+            .unwrap_or(Duration::from_secs(1))
+            .max(Duration::from_millis(50)));
+    }
+    Err(error)
 }
 
 async fn send(writer: &Writer, message: Message) -> Result<()> {

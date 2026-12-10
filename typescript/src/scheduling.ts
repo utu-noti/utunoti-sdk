@@ -224,6 +224,7 @@ export class Flights<K, T, P = never> {
 }
 
 export interface Account {
+  key: string;
   pacer: Pacer;
   backgroundSlots: Slots;
   retryAt: number;
@@ -232,6 +233,31 @@ export interface Account {
 const accounts = new Map<string, WeakRef<Account>>();
 const origins = new Map<string, WeakRef<Pacer>>();
 const verifiedCredentials = new Map<string, WeakRef<Account>>();
+
+// Retain only the retry information when all clients for an account close.
+const MAX_MINUTE_NOTICES = 1024;
+const minuteNotices = new Map<string, { until: number; retryAt: number }>();
+
+export function minuteNotice(account: Account) {
+  const notice = minuteNotices.get(account.key);
+  if (notice && notice.until > performance.now()) return notice;
+  if (notice) minuteNotices.delete(account.key);
+  return undefined;
+}
+
+export function rememberMinute(account: Account, retryAt: number): void {
+  const wait = retryAt - Date.now();
+  if (wait <= 0) return;
+  const until = performance.now() + wait;
+  const previous = minuteNotice(account);
+  if (previous && previous.until >= until) return;
+  minuteNotices.delete(account.key);
+  minuteNotices.set(account.key, { until, retryAt });
+  if (minuteNotices.size > MAX_MINUTE_NOTICES) {
+    const oldest = minuteNotices.keys().next();
+    if (!oldest.done) minuteNotices.delete(oldest.value);
+  }
+}
 
 export function verifiedAccount(credential: string | undefined): Account | undefined {
   return credential === undefined ? undefined : verifiedCredentials.get(credential)?.deref();
@@ -258,7 +284,7 @@ function shared<T extends object>(registry: Map<string, WeakRef<T>>, key: string
 }
 
 export function accountFor(key: string): Account {
-  return shared(accounts, key, () => ({ pacer: new Pacer(), backgroundSlots: new Slots(2), retryAt: 0 }));
+  return shared(accounts, key, () => ({ key, pacer: new Pacer(), backgroundSlots: new Slots(2), retryAt: 0 }));
 }
 
 export function originPacer(origin: string): Pacer {

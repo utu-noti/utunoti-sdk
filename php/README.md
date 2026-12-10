@@ -16,10 +16,18 @@ if (($videos['code'] ?? null) === 'LIST_REFRESH_PENDING') {
 ```
 
 - `me()` verifies the service environment and account. Use `subscribe()`, `listSubscriptions()`, and `unsubscribe()` to manage followed channels. The quota lookup returns the current limit, usage, remaining requests, and UTC timestamps. The lookup does not count toward the video list quota.
-- The default is four requests per second. Set the `requestsPerSecond` constructor argument to adjust it. Queue time counts toward the deadline. After authentication, PHP processes that use the same cache directory share a dispatch schedule for each service environment and account. The service enforces the overall quota across hosts.
+- The default is four requests per second. Set the `requestsPerSecond` constructor argument to adjust it. Queue time counts toward the deadline. After authentication, PHP processes that use the same cache directory share a dispatch schedule for each service environment and account. The service applies its limits across hosts and API keys.
 - Read valid video lists directly from local SQLite. The SDK sends an ETag when it needs to revalidate. On `202`, it follows `retry_at` or `Retry-After`. Video list requests allow up to three attempts. Retries for transient network errors and temporary `503` responses are subject to the same deadline.
 - `watch($handler, $shouldStop)` is designed for long-running CLI workers. After the callback returns successfully, the SDK saves the event ID and cursor and sends an ACK. It reconnects from the saved cursor and rebuilds followed channels' video lists if the cursor expires. Keep callbacks short. Queue slow application work so the worker can continue processing heartbeats.
 - `ApiError` exposes `errorCode`, the HTTP `status`, and, where available, `retryAt` and the sign-up URL. Keep API keys out of program output. Connections use HTTPS or WSS. HTTP is allowed for loopback testing.
+
+### Account limits and followed channels
+
+The service allows up to 10 rate-limited requests per account in any rolling 60 seconds. SDK keys and MCP operations that use this account limit share it. The requests-per-second setting controls local transport pacing. Video retrieval has its own quota.
+
+After verifying the service environment and account, the SDK shares an account minute cooldown across clients in the same process. A rate-limited REST request waits if its deadline allows. Otherwise it returns `LIST_RATE_LIMIT` with the service's `retry_at`. Video quota retries apply only to video retrieval. HTTP event recovery and snapshot rebuild requests can wait for the account minute limit. WebSocket handshakes, automatic replay, and acknowledgements sent over the socket follow their existing rules.
+
+Each call to `listSubscriptions()` checks with the service after verifying the credential. The SDK uses a private ETag and reuses its stored body when the service confirms it with 304. A 200 refreshes the list, including changes made by another client. Both responses use one request from the minute limit and leave the video quota unchanged.
 
 ## Paged video catalogs
 

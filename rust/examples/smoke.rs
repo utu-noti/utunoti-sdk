@@ -9,6 +9,9 @@ use utunoti_sdk::{Client, Event, Videos};
 async fn main() -> Result<(), Box<dyn Error>> {
     let channel = std::env::var("UTUNOTI_SMOKE_CHANNEL")?;
     let client = Client::from_env()?;
+    if std::env::var("UTUNOTI_SMOKE_SUBSCRIPTION_CONTRACT").as_deref() == Ok("1") {
+        return check_subscription_contract(&client, &channel).await;
+    }
     let identity = client.me().await?;
     assert!(!identity.notification_stream_id.is_empty());
     let baseline = client.get_account_quota().await?;
@@ -36,12 +39,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn check_subscription_contract(client: &Client, channel: &str) -> Result<(), Box<dyn Error>> {
+    assert!(client.list_subscriptions().await?.is_empty());
+    assert!(client.list_subscriptions().await?.is_empty());
+    let subscriptions = client.list_subscriptions().await?;
+    assert_eq!(subscriptions.len(), 1);
+    assert_eq!(subscriptions[0].channel_id, channel);
+    let mut retry_at = None;
+    for _ in 0..2 {
+        let error = client.list_subscriptions().await.unwrap_err();
+        assert_eq!(error.status, Some(403));
+        assert_eq!(error.code, "LIST_RATE_LIMIT");
+        let retry = error.retry_at.expect("missing retry time");
+        assert!(retry > chrono::Utc::now());
+        assert!(retry_at.is_none_or(|previous| retry == previous));
+        retry_at = Some(retry);
+    }
+    Ok(())
+}
+
 async fn check_subscription(
     client: &Client,
     channel: &str,
     used: u64,
 ) -> Result<(), Box<dyn Error>> {
-    let subscriptions = try_join_all((0..6).map(|_| client.list_subscriptions())).await?;
+    let reads = if std::env::var("UTUNOTI_SMOKE_REAL_CORE").as_deref() == Ok("1") {
+        1
+    } else {
+        6
+    };
+    let subscriptions = try_join_all((0..reads).map(|_| client.list_subscriptions())).await?;
     assert!(
         subscriptions
             .iter()

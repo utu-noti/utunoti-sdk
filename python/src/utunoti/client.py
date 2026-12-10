@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from pathlib import Path
 import random
 import re
 import time
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -28,6 +30,12 @@ from .transport import RequestPacer, Response, Transport, cache_policy, endpoint
 
 
 _MAX_CATALOG_CURSOR_LENGTH = 12 * 1024
+_MAX_MINUTE_NOTICES = 1024
+_ETAG = re.compile(r'(?:W/)?"[!#-~]*"')
+
+
+class _MinuteDeferred(Exception):
+    pass
 
 
 @dataclass
@@ -58,6 +66,7 @@ async def _share[K, T](
 
 @dataclass
 class _Account:
+    scope: tuple[str, str, str]
     pacer: RequestPacer = field(default_factory=RequestPacer)
     retry_at: float = 0
     background_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2))
@@ -67,16 +76,48 @@ class _Account:
 
 
 _ACCOUNTS: WeakKeyDictionary[
-    asyncio.AbstractEventLoop, WeakValueDictionary[tuple[str, str], _Account]
+    asyncio.AbstractEventLoop, WeakValueDictionary[tuple[str, str, str], _Account]
 ] = WeakKeyDictionary()
 
 
-def _account(identity: Identity) -> _Account:
+# Keep active notices independent of client and event-loop lifetimes. Bound the
+# number of remembered accounts; the service enforces the limit on every request.
+_MINUTE_NOTICES: OrderedDict[tuple[str, str, str], tuple[float, float]] = OrderedDict()
+_MINUTE_LOCK = Lock()
+
+
+def _minute_notice(account: _Account) -> tuple[float, float]:
+    with _MINUTE_LOCK:
+        notice = _MINUTE_NOTICES.get(account.scope)
+        if notice is not None:
+            if notice[0] > time.monotonic():
+                return notice
+            del _MINUTE_NOTICES[account.scope]
+        return 0, 0
+
+
+def _remember_minute(account: _Account, retry_at: float, wall_time: float) -> None:
+    delay = retry_at - wall_time
+    if delay <= 0:
+        return
+    until = time.monotonic() + delay
+    with _MINUTE_LOCK:
+        existing = _MINUTE_NOTICES.get(account.scope)
+        if existing is not None and existing[0] >= until:
+            return
+        _MINUTE_NOTICES[account.scope] = (until, retry_at)
+        _MINUTE_NOTICES.move_to_end(account.scope)
+        if len(_MINUTE_NOTICES) > _MAX_MINUTE_NOTICES:
+            _MINUTE_NOTICES.popitem(last=False)
+
+
+def _account(origin: str, identity: Identity) -> _Account:
     loop = asyncio.get_running_loop()
     accounts = _ACCOUNTS.setdefault(loop, WeakValueDictionary())
-    current = accounts.get(identity.account)
+    key = (origin, *identity.account)
+    current = accounts.get(key)
     if current is None:
-        current = accounts[identity.account] = _Account()
+        current = accounts[key] = _Account(key)
     return current
 
 
@@ -134,6 +175,7 @@ class UtuNotiClient:
         self._identity: Identity | None = None
         self._auth_problem: UtuNotiError | None = None
         self._auth_revision = 0
+        self._subscriptions: tuple[str, tuple[Subscription, ...]] | None = None
         self._account: _Account | None = None
         self._identity_flights: dict[None, _Flight[Identity]] = {}
         self._videos: dict[CacheKey, _Flight[VideoList | RefreshPending]] = {}
@@ -194,6 +236,7 @@ class UtuNotiClient:
 
     def _invalidate_auth(self, error: UtuNotiError) -> None:
         self._identity = None
+        self._subscriptions = None
         self._auth_problem = error
         self._auth_revision += 1
         for watcher in self._watchers:
@@ -221,7 +264,7 @@ class UtuNotiClient:
         await self._store.call(self._store.db)
         self._identity = identity
         self._auth_problem = None
-        self._account = _account(identity)
+        self._account = _account(str(self._transport.base), identity)
         self._transport.set_pacer(self._account.pacer)
         return identity
 
@@ -265,13 +308,60 @@ class UtuNotiClient:
             raise UtuNotiError("PROTOCOL_ERROR", status=response.status) from None
         return body
 
+    async def _verified_before(self, deadline: float) -> Identity:
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await self._me()
+        except TimeoutError:
+            raise UtuNotiError("TIMEOUT") from None
+
+    async def _account_request(
+        self, account: _Account, revision: int, deadline: float, method: str, path: str,
+        *, payload: dict | None = None, query: dict[str, str] | None = None, etag: str | None = None,
+    ) -> Response:
+        loop = asyncio.get_running_loop()
+
+        def before_send() -> None:
+            self._guard_auth(revision)
+            if _minute_notice(account)[0]:
+                raise _MinuteDeferred
+
+        while True:
+            self._guard_auth(revision)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise UtuNotiError("TIMEOUT")
+            until, retry = _minute_notice(account)
+            wait = until - time.monotonic()
+            if wait > 0:
+                if wait >= remaining:
+                    raise UtuNotiError(
+                        "LIST_RATE_LIMIT", status=403, rate_limit_scope="account_minute", retry_at=as_utc(retry),
+                    )
+                await asyncio.sleep(wait)
+                continue
+            try:
+                response = await self._transport.request(
+                    method, path, timeout=remaining, payload=payload, query=query, etag=etag, before_send=before_send,
+                )
+            except _MinuteDeferred:
+                continue
+            if response.status == 403:
+                error = self._transport.problem(response)
+                if error.rate_limit_scope == "account_minute" and error.retry_at is not None:
+                    _remember_minute(account, error.retry_at.timestamp(), self._clock())
+            return response
+
     async def _call_response(
         self, method: str, path: str, expected: set[int], payload: dict | None = None,
         *, query: dict[str, str] | None = None,
     ) -> Response:
-        await self._me()
+        deadline = self._check_open().time() + self._timeout
+        await self._verified_before(deadline)
         revision = self._auth_revision
-        response = await self._transport.request(method, path, payload=payload, timeout=self._timeout, query=query)
+        account = self._account
+        assert account is not None
+        response = await self._account_request(account, revision, deadline, method, path, payload=payload, query=query)
         if response.status not in expected:
             raise self._checked_problem(response)
         self._guard_auth(revision)
@@ -302,8 +392,38 @@ class UtuNotiClient:
 
     async def list_subscriptions(self) -> tuple[Subscription, ...]:
         async with self._operation():
-            return await self._call("GET", "/v1/subscriptions", {200},
-                                    lambda body: tuple(map(models.subscription, models.items(body))))
+            deadline = self._check_open().time() + self._timeout
+            await self._verified_before(deadline)
+            revision = self._auth_revision
+            account = self._account
+            assert account is not None
+            candidate = self._subscriptions
+            response = await self._account_request(
+                account, revision, deadline, "GET", "/v1/subscriptions", etag=candidate[0] if candidate else None,
+            )
+            if response.status == 304 and candidate is None:
+                response = await self._account_request(account, revision, deadline, "GET", "/v1/subscriptions")
+            if response.status not in (200, 304):
+                raise self._checked_problem(response)
+            self._guard_auth(revision)
+            if response.status == 304:
+                validator = response.headers.get("ETag")
+                if candidate is None or (validator is not None
+                    and validator.removeprefix("W/") != candidate[0].removeprefix("W/")):
+                    raise UtuNotiError("PROTOCOL_ERROR", status=304)
+                return candidate[1]
+            try:
+                items = tuple(map(models.subscription, models.items(self._body(response))))
+            except ValueError:
+                raise UtuNotiError("PROTOCOL_ERROR", status=200) from None
+            validator = self._etag(response)
+            if self._subscriptions is candidate:
+                self._subscriptions = (validator, items) if validator is not None else None
+            return items
+
+    def _etag(self, response: Response) -> str | None:
+        tag = response.headers.get("ETag")
+        return tag if tag is not None and _ETAG.fullmatch(tag) and not self._transport.contains_key(tag) else None
 
     def _check_channel(self, channel_id: str) -> None:
         if not models.valid_channel(channel_id) or self._transport.contains_key(channel_id):
@@ -367,7 +487,7 @@ class UtuNotiClient:
     ) -> VideoList | RefreshPending:
         loop = self._check_open()
         deadline = loop.time() + self._timeout
-        identity = await self._me()
+        identity = await self._verified_before(deadline)
         key = (*identity.account, channel_id)
         revision = self._auth_revision
         snapshot = await self._store.call(self._store.snapshot, key)
@@ -419,7 +539,7 @@ class UtuNotiClient:
             if not background:
                 self._guard_auth(revision)
                 etag = candidate.etag if candidate and candidate.hard > self._clock() else None
-                return await self._send_list(key[2], account, remaining, etag), etag
+                return await self._send_list(key[2], account, revision, deadline, etag), etag
             try:
                 async with asyncio.timeout_at(deadline):
                     async with account.background_slots:
@@ -427,19 +547,19 @@ class UtuNotiClient:
                             continue
                         self._guard_auth(revision)
                         etag = candidate.etag if candidate and candidate.hard > self._clock() else None
-                        return await self._send_list(key[2], account, deadline - loop.time(), etag), etag
+                        return await self._send_list(key[2], account, revision, deadline, etag), etag
             except TimeoutError:
                 raise UtuNotiError("TIMEOUT") from None
 
     async def _send_list(
-        self, channel_id: str, account: _Account, timeout: float, etag: str | None,
+        self, channel_id: str, account: _Account, revision: int, deadline: float, etag: str | None,
     ) -> Response:
-        response = await self._transport.request(
-            "GET", f"/v1/channels/{channel_id}/videos", timeout=timeout, etag=etag,
+        response = await self._account_request(
+            account, revision, deadline, "GET", f"/v1/channels/{channel_id}/videos", etag=etag,
         )
         if response.status == 403:
             error = self._transport.problem(response)
-            if error.code == "LIST_RATE_LIMIT":
+            if error.code == "LIST_RATE_LIMIT" and error.rate_limit_scope is None:
                 when = error.retry_at.timestamp() if error.retry_at else self._clock() + self._backoff(0)
                 account.retry_at = max(account.retry_at, when)
         return response
@@ -513,7 +633,8 @@ class UtuNotiClient:
                     outcome = RefreshPending(as_utc(when))
                 else:
                     error = self._checked_problem(response)
-                    if error.status == 403 and error.code == "LIST_RATE_LIMIT" and error.retry_at is None:
+                    if (error.status == 403 and error.code == "LIST_RATE_LIMIT"
+                        and error.rate_limit_scope is None and error.retry_at is None):
                         error = UtuNotiError(error.code, status=error.status, retry_at=as_utc(account.retry_at))
                     if error.status != 503 or (error.retry_at is None and error.code != "SERVICE_UNAVAILABLE"):
                         raise error
@@ -542,10 +663,7 @@ class UtuNotiClient:
         entry = None
         if hard is not None:
             soft, discard = cache_policy(response.headers, response.sent, response.received, hard)
-            etag = response.headers.get("ETag")
-            if etag is not None and (self._transport.contains_key(etag)
-                                     or not re.fullmatch(r'(?:W/)?"[\x21\x23-\x7e]*"', etag)):
-                etag = None
+            etag = self._etag(response)
             if not discard:
                 entry = CacheEntry(json.dumps(body, ensure_ascii=True), etag, soft, hard, uuid4().hex)
         await self._store.call(self._store.replace, key, snapshot, entry)

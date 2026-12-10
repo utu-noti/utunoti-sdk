@@ -361,3 +361,130 @@ func TestRedirectAndMutationAreNeverReplayed(t *testing.T) {
 		t.Fatalf("mutation error %v, mutation requests %d, redirected requests %d", err, mutations.Load(), redirects.Load())
 	}
 }
+
+func TestSubscriptionETagRevalidatesAndIsolatesCredentials(t *testing.T) {
+	now := time.Now().UTC()
+	var calls atomic.Int32
+	validators := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			testIdentity(w, r)
+		case "/v1/subscriptions":
+			count := calls.Add(1)
+			if count == 8 {
+				jsonResponse(w, 401, map[string]any{"code": "INVALID_API_KEY"})
+				return
+			}
+			tag, title := "\"followed-v1\"", "Initial channel"
+			if count >= 4 {
+				tag, title = "\"followed-v2\"", "Changed elsewhere"
+			}
+			if count >= 6 {
+				tag = ""
+			}
+			sent := r.Header.Get("If-None-Match")
+			validators <- sent
+			if tag != "" {
+				w.Header().Set("ETag", tag)
+			}
+			if count == 1 || tag != "" && sent == tag {
+				w.WriteHeader(304)
+				return
+			}
+			jsonResponse(w, 200, map[string]any{"items": []Subscription{{Channel{testChannel, title}, now}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	first := testClient(t, srv.URL, "first-test-key", dir, 100)
+	rotated := testClient(t, srv.URL, "rotated-test-key", dir, 100)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for index, client := range []*Client{first, first, first, rotated, first, first} {
+		items, err := client.ListSubscriptions(ctx)
+		title := "Initial channel"
+		if index >= 2 {
+			title = "Changed elsewhere"
+		}
+		if err != nil || len(items) != 1 || items[0].Title != title {
+			t.Fatalf("list %d = %v, %v", index, items, err)
+		}
+		items[0].Title = "caller mutation"
+	}
+	var revoked *Error
+	if _, err := first.ListSubscriptions(ctx); !errors.As(err, &revoked) || revoked.Status != 401 {
+		t.Fatalf("revoked credential returned %v", err)
+	}
+	for _, want := range []string{"", "", "\"followed-v1\"", "\"followed-v1\"", "", "\"followed-v2\"", ""} {
+		select {
+		case received := <-validators:
+			if received != want {
+				t.Fatalf("If-None-Match = %q, want %q", received, want)
+			}
+		default:
+			t.Fatalf("missing If-None-Match %q", want)
+		}
+	}
+}
+
+func TestAccountCooldownAcrossKeysIsSeparateFromVideoQuota(t *testing.T) {
+	retry := time.Now().UTC().Add(55 * time.Second)
+	var minutes atomic.Bool
+	var writes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			testIdentity(w, r)
+		case "/v1/channels/" + testChannel + "/videos":
+			jsonResponse(w, 403, map[string]any{"code": "LIST_RATE_LIMIT", "retry_at": retry})
+		case "/v1/subscriptions":
+			if r.Method == http.MethodPost {
+				writes.Add(1)
+			}
+			if minutes.Load() && r.Header.Get("Authorization") != "Bearer other-test-key" {
+				jsonResponse(w, 403, map[string]any{
+					"code": "LIST_RATE_LIMIT", "retry_at": retry, "rate_limit_scope": "account_minute",
+				})
+			} else {
+				jsonResponse(w, 200, map[string]any{"items": []Subscription{}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	first := testClient(t, srv.URL, "first-test-key", dir, 100)
+	rotated := testClient(t, srv.URL, "rotated-test-key", dir, 100)
+	other := testClient(t, srv.URL, "other-test-key", dir, 100)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var hourly *Error
+	if _, err := first.GetVideos(ctx, testChannel); !errors.As(err, &hourly) || hourly.RateLimitScope != "" {
+		t.Fatalf("video quota returned %v", err)
+	}
+	if items, err := rotated.ListSubscriptions(ctx); err != nil || len(items) != 0 {
+		t.Fatalf("list during video quota cooldown = %v, %v", items, err)
+	}
+	minutes.Store(true)
+	var server, local *Error
+	if _, err := first.ListSubscriptions(ctx); !errors.As(err, &server) || server.RateLimitScope != "account_minute" {
+		t.Fatalf("server cooldown returned %v", err)
+	}
+	first.Close()
+	rotated.Close()
+	fresh := testClient(t, srv.URL, "fresh-test-key", dir, 100)
+	if _, err := fresh.Follow(ctx, testChannel); !errors.As(err, &local) ||
+		local.RateLimitScope != "account_minute" || !local.RetryAt.Equal(retry) {
+		t.Fatalf("local cooldown returned %v", err)
+	}
+	if writes.Load() != 0 {
+		t.Fatal("local cooldown sent a POST")
+	}
+	if items, err := other.ListSubscriptions(ctx); err != nil || len(items) != 0 {
+		t.Fatalf("other account list = %v, %v", items, err)
+	}
+}

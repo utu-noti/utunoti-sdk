@@ -15,6 +15,10 @@ public final class Smoke {
 
     public static void main(String[] args) throws Exception {
         try (var client = new UtuNotiClient()) {
+            if ("1".equals(System.getenv("UTUNOTI_SMOKE_SUBSCRIPTION_CONTRACT"))) {
+                checkSubscriptionContract(client);
+                return;
+            }
             var id = client.me();
             System.out.printf("account=%s environment=%s%n", id.accountId(), id.environmentId());
             var initial = client.getAccountQuota();
@@ -39,11 +43,37 @@ public final class Smoke {
         }
     }
 
+    private static void checkSubscriptionContract(UtuNotiClient client) throws Exception {
+        if (!client.listSubscriptions().isEmpty() || !client.listSubscriptions().isEmpty()) {
+            throw new IllegalStateException("smoke: expected no followed channels");
+        }
+        var followed = client.listSubscriptions().stream().map(item -> item.channelId()).toList();
+        if (!followed.equals(List.of(System.getenv("UTUNOTI_SMOKE_CHANNEL")))) {
+            throw new IllegalStateException("smoke: missing externally followed channel");
+        }
+        Instant retryAt = null;
+        for (int i = 0; i < 2; i++) {
+            try {
+                client.listSubscriptions();
+            } catch (UtuNotiException error) {
+                if (error.status() != 403 || !"LIST_RATE_LIMIT".equals(error.code())
+                        || error.retryAt() == null || !error.retryAt().isAfter(Instant.now())
+                        || (retryAt != null && !retryAt.equals(error.retryAt()))) {
+                    throw error;
+                }
+                retryAt = error.retryAt();
+                continue;
+            }
+            throw new IllegalStateException("smoke: expected a retryable account-minute limit");
+        }
+    }
+
     private static void parallelReads(UtuNotiClient client, String channel) throws Exception {
         var pool = Executors.newFixedThreadPool(8);
         try {
             var calls = new ArrayList<java.util.concurrent.Future<Void>>();
-            for (int i = 0; i < 8; i++) {
+            int reads = "1".equals(System.getenv("UTUNOTI_SMOKE_REAL_CORE")) ? 2 : 8;
+            for (int i = 0; i < reads; i++) {
                 boolean quota = i % 2 == 0;
                 calls.add(pool.submit(() -> {
                     if (quota) {

@@ -4,21 +4,21 @@ Use the utu-noti SDK to receive notifications for new YouTube videos, retrieve r
 
 ## Download and install
 
-[GitHub Releases v0.3.1](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.1) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/SHA256SUMS) to verify them.
+[GitHub Releases v0.3.2](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.2) provides these downloads. Use [SHA256SUMS](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/SHA256SUMS) to verify them.
 
 | Language | Download | Installation and examples |
 | --- | --- | --- |
-| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-0.3.1-py3-none-any.whl) | [Python package and CLI](python/README.md) |
-| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-0.3.1.tgz) | [Node.js package](typescript/README.md) |
-| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-go-0.3.1.zip) | [Go module and go get](go/README.md) |
-| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-rust-0.3.1.zip) | [Cargo path dependency](rust/README.md) |
-| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-php-0.3.1.zip) | [Composer package](php/README.md) |
-| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.1/utunoti-java-0.3.1.zip) | [Maven package](java/README.md) |
+| Python | [Wheel](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/utunoti-0.3.2-py3-none-any.whl) | [Python package and CLI](python/README.md) |
+| JavaScript / TypeScript | [Node.js package](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/utunoti-0.3.2.tgz) | [Node.js package](typescript/README.md) |
+| Go | [Go source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/utunoti-go-0.3.2.zip) | [Go module and go get](go/README.md) |
+| Rust | [Rust source archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/utunoti-rust-0.3.2.zip) | [Cargo path dependency](rust/README.md) |
+| PHP | [Composer package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/utunoti-php-0.3.2.zip) | [Composer package](php/README.md) |
+| Java | [Maven package archive](https://github.com/utu-noti/utunoti-sdk/releases/download/v0.3.2/utunoti-java-0.3.2.zip) | [Maven package](java/README.md) |
 
-Clone the public repository at the `v0.3.1` tag to work with this version of the source.
+Clone the public repository at the `v0.3.2` tag to work with this version of the source.
 
 ```sh
-git clone --branch v0.3.1 https://github.com/utu-noti/utunoti-sdk.git
+git clone --branch v0.3.2 https://github.com/utu-noti/utunoti-sdk.git
 ```
 
 ## Video catalog and changes
@@ -49,9 +49,15 @@ Each SDK can read up to seven days of valid events for its consumer. The first p
 - [Receive YouTube notifications with the Python SDK](https://utu-noti.com/docs/python-quickstart?lang=en)
 - [Use MCP to let an AI agent query followed channels](https://utu-noti.com/docs/mcp-followed-channels?lang=en)
 
-## Caching and quota
+## Caching, rate limits, and quota
 
-The recent-video methods can serve valid lists from the local cache. Catalog pages and changes query the service directly. The SDK limits how often it sends requests to the service. Checking your remaining quota does not consume video list quota. When a notification connection drops, the listener can reconnect and replay events still within the retention window.
+Recent-video methods can serve fresh results from the local cache. Catalog pages and changes query the service directly. A successful video list response uses one unit of the video list quota for either `200` or `304`. Checking quota and reading followed channels use zero units of that quota.
+
+The SDK revalidates the followed channels list on every call. With a compatible service, it sends a private ETag and reuses the saved body when the service replies `304`. Changes made in the website or another client are visible on the next call.
+
+The shared limit accepts up to 10 applicable requests per account in a rolling 60-second window across API keys and service entry points. An account-minute `403 LIST_RATE_LIMIT` includes `retry_at` and `rate_limit_scope: "account_minute"`. The SDK uses that retry time for later applicable requests for the same account and environment, within each operation's deadline. The request pacing setting still controls how quickly the client sends requests.
+
+WebSocket handshakes, reconnects, automatic replay, and WebSocket ACKs continue during an API cooldown. HTTP requests to rebuild a snapshot, pull events, or confirm a recovery page use the shared limit.
 
 ## Test the SDK
 
@@ -66,4 +72,4 @@ python -B smoke.py --cwd php -- php examples/smoke.php
 python -B smoke.py --cwd java -- mvn -q compile exec:java -Dexec.mainClass=com.utunoti.sdk.Smoke
 ```
 
-Add `--expired-resume` to simulate an expired cursor or `--handshake-limit` to check retries when the service limits notification connections.
+Add `--expired-resume` to simulate an expired cursor, `--snapshot-limit` to check that snapshot rebuilds resume after an account-minute cooldown, or `--handshake-limit` to check retries when the service limits notification connections.

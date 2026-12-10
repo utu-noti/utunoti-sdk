@@ -28,6 +28,9 @@ func run() (outcome error) {
 		return err
 	}
 	defer client.Close()
+	if os.Getenv("UTUNOTI_SMOKE_SUBSCRIPTION_CONTRACT") == "1" {
+		return checkSubscriptionContract(ctx, client)
+	}
 	id, err := client.Me(ctx)
 	if err != nil {
 		var problem *utunoti.Error
@@ -87,9 +90,39 @@ func run() (outcome error) {
 	return nil
 }
 
+func checkSubscriptionContract(ctx context.Context, client *utunoti.Client) error {
+	for i := 0; i < 3; i++ {
+		items, err := client.ListSubscriptions(ctx)
+		if err != nil {
+			return err
+		}
+		if i < 2 && len(items) != 0 {
+			return errors.New("smoke: expected no followed channels")
+		}
+		if i == 2 && (len(items) != 1 || items[0].ChannelID != os.Getenv("UTUNOTI_SMOKE_CHANNEL")) {
+			return errors.New("smoke: missing externally followed channel")
+		}
+	}
+	var retry time.Time
+	for i := 0; i < 2; i++ {
+		_, err := client.ListSubscriptions(ctx)
+		var problem *utunoti.Error
+		if !errors.As(err, &problem) || problem.Status != 403 || problem.Code != "LIST_RATE_LIMIT" ||
+			!problem.RetryAt.After(time.Now()) || (!retry.IsZero() && !problem.RetryAt.Equal(retry)) {
+			return fmt.Errorf("smoke: expected the account-minute retry time, got %v", err)
+		}
+		retry = problem.RetryAt
+	}
+	return nil
+}
+
 func parallelReads(ctx context.Context, client *utunoti.Client, channel string) error {
 	var group sync.WaitGroup
-	results := make(chan error, 8)
+	reads := 8
+	if os.Getenv("UTUNOTI_SMOKE_REAL_CORE") == "1" {
+		reads = 2
+	}
+	results := make(chan error, reads)
 	for i := 0; i < cap(results); i++ {
 		group.Add(1)
 		go func(i int) {

@@ -99,6 +99,54 @@ class UtuNotiClientTest {
         }
     }
 
+    @Test void revalidatesPrivateSubscriptionsAndSharesMinuteRetry() throws Exception {
+        var validators = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var mode = new java.util.concurrent.atomic.AtomicInteger(5);
+        var retry = new java.util.concurrent.atomic.AtomicReference<Instant>();
+        try (var server = new Server(exchange -> {
+            assertEquals("/v1/subscriptions", exchange.getRequestURI().getPath());
+            String validator = exchange.getRequestHeaders().getFirst("If-None-Match");
+            validators.add(validator == null ? "" : validator);
+            int state = mode.get();
+            if (state == 5) {
+                mode.set(1);
+                exchange.sendResponseHeaders(304, -1);
+                return;
+            }
+            if (state == 3) {
+                retry.set(Instant.now().plusSeconds(12));
+                exchange.getResponseHeaders().set("Retry-After", "60");
+                respond(exchange, 403, Map.of("code", "LIST_RATE_LIMIT", "rate_limit_scope", "account_minute",
+                        "retry_at", retry.get().toString()));
+                return;
+            }
+            String etag = state == 2 ? "W/\"new\"" : "W/\"original\"";
+            if (state != 4) exchange.getResponseHeaders().set("ETag", etag);
+            if (state != 4 && etag.equals(validator)) {
+                exchange.sendResponseHeaders(304, -1);
+                return;
+            }
+            respond(exchange, 200, Map.of("items", List.of(Map.of("channel_id", CHANNEL,
+                    "title", state == 2 ? "renamed" : "original", "subscribed_at", "2026-01-01T00:00:00Z"))));
+        }); var first = client(server, "fixture-key-first", 100); var second = client(server, "fixture-key-second", 100)) {
+            assertEquals("original", first.listSubscriptions().get(0).title());
+            assertEquals("original", first.listSubscriptions().get(0).title());
+            mode.set(2);
+            assertEquals("renamed", first.listSubscriptions().get(0).title());
+            assertEquals("renamed", second.listSubscriptions().get(0).title());
+            mode.set(4);
+            assertEquals("original", first.listSubscriptions().get(0).title());
+            assertEquals("original", first.listSubscriptions().get(0).title());
+            mode.set(3);
+            var limited = assertThrows(UtuNotiException.class, first::listSubscriptions);
+            assertEquals(403, limited.status());
+            assertEquals("account_minute", limited.rateLimitScope());
+            assertEquals(retry.get(), limited.retryAt());
+            assertEquals(limited.retryAt(), assertThrows(UtuNotiException.class, second::getAccountQuota).retryAt());
+            assertEquals(List.of("", "", "W/\"original\"", "W/\"original\"", "", "W/\"new\"", "", ""), validators);
+        }
+    }
+
     @Test void keepsConditionalBodyUntilHardExpiration() throws Exception {
         var validators = new java.util.concurrent.CopyOnWriteArrayList<String>();
         var expiry = new java.util.concurrent.atomic.AtomicReference<Instant>();

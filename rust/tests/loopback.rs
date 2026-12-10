@@ -15,7 +15,10 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
-use utunoti_sdk::{Client, EventKind, PullEventsOptions, VideoChangeOperation, VideoPageResult, Videos, WatchOptions};
+use utunoti_sdk::{
+    Client, EventKind, PullEventsOptions, VideoChangeOperation, VideoPageResult, Videos,
+    WatchOptions,
+};
 
 const CHANNEL: &str = "UC0000000000000000000001";
 const OTHER_CHANNEL: &str = "UC0000000000000000000002";
@@ -37,6 +40,9 @@ struct StateData {
     calls: Mutex<Vec<Call>>,
     video_requests: AtomicUsize,
     usage_requests: AtomicUsize,
+    subscription_mode: AtomicUsize,
+    rebuild_retry: Mutex<Option<Instant>>,
+    rebuilt_resume: Mutex<Option<Instant>>,
     behavior: AtomicUsize,
     auth_redirect: AtomicBool,
     resumes: Mutex<Vec<Value>>,
@@ -133,7 +139,7 @@ async fn rest(State(data): State<Arc<StateData>>, request: Request) -> Response 
         "/v1/me" => Json(json!({
             "environment_id": data.environment, "account_id": owner, "notification_stream_id": "stream"
         })).into_response(),
-        "/v1/subscriptions" => Json(json!({"items": []})).into_response(),
+        "/v1/subscriptions" => subscription_list(&data, owner, request.headers()),
         "/v1/events/consumer" | "/v1/events/pull" | "/v1/events/ack" => recovery(&data, owner, request).await,
         "/v1/channels/resolve" => problem(503, "SERVICE_UNAVAILABLE", None),
         "/v1/usage" => {
@@ -188,12 +194,146 @@ async fn rest(State(data): State<Arc<StateData>>, request: Request) -> Response 
                 ).into_response(),
                 2 if count == 0 => return problem(403, "LIST_RATE_LIMIT", Some("3")),
                 4 => sleep(Duration::from_millis(130)).await,
+                6 if channel == OTHER_CHANNEL => {
+                    let mut retry = data.rebuild_retry.lock().unwrap();
+                    if retry.is_none() {
+                        *retry = Some(Instant::now() + Duration::from_secs(3));
+                        return minute_limited(TimeDelta::seconds(3));
+                    }
+                }
                 _ => {}
             }
             list_response(request.headers(), channel, count)
         }
         _ => axum::http::StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn subscription_list(data: &StateData, owner: &str, headers: &HeaderMap) -> Response {
+    let mode = data.subscription_mode.load(Ordering::SeqCst);
+    match mode {
+        0 => return Json(json!({"items": []})).into_response(),
+        3 if owner == "a" => return minute_limited(TimeDelta::seconds(12)),
+        5 => {
+            data.subscription_mode.store(1, Ordering::SeqCst);
+            return axum::http::StatusCode::NOT_MODIFIED.into_response();
+        }
+        _ => {}
+    }
+    let etag = if mode == 2 {
+        "W/\"subscriptions-v2\""
+    } else {
+        "W/\"subscriptions-v1\""
+    };
+    if headers
+        .get("if-none-match")
+        .is_some_and(|value| value == etag)
+        && mode != 4
+    {
+        return (axum::http::StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response();
+    }
+    let mut items = Vec::new();
+    if owner == "a" {
+        for channel in [CHANNEL, OTHER_CHANNEL] {
+            items.push(json!({
+                "channel_id": channel, "title": if mode == 2 { "renamed" } else { "fixture" },
+                "subscribed_at": "2026-01-01T00:00:00Z",
+            }));
+        }
+    }
+    let mut response = Json(json!({"items": items})).into_response();
+    if mode != 4 {
+        response.headers_mut().insert("etag", etag.parse().unwrap());
+    }
+    response
+}
+
+fn minute_limited(delay: TimeDelta) -> Response {
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        [("retry-after", "60")],
+        Json(json!({
+            "code": "LIST_RATE_LIMIT", "rate_limit_scope": "account_minute",
+            "retry_at": Utc::now() + delay,
+        })),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn subscriptions_revalidate_and_share_only_the_account_minute_cooldown() {
+    let fixture = Fixture::start().await;
+    let first = fixture.client(KEY, 100.0, Duration::from_secs(2));
+    let rotated = fixture.client(ROTATED, 100.0, Duration::from_secs(2));
+    let other = fixture.client(OTHER, 100.0, Duration::from_secs(2));
+    fixture.data.subscription_mode.store(5, Ordering::SeqCst);
+    assert_eq!(
+        first.list_subscriptions().await.unwrap()[0].title,
+        "fixture"
+    );
+    assert_eq!(
+        first.list_subscriptions().await.unwrap()[0].title,
+        "fixture"
+    );
+    fixture.data.subscription_mode.store(2, Ordering::SeqCst);
+    assert_eq!(
+        first.list_subscriptions().await.unwrap()[0].title,
+        "renamed"
+    );
+    assert_eq!(
+        rotated.list_subscriptions().await.unwrap()[0].title,
+        "renamed"
+    );
+    fixture.data.subscription_mode.store(4, Ordering::SeqCst);
+    assert_eq!(
+        first.list_subscriptions().await.unwrap()[0].title,
+        "fixture"
+    );
+    assert_eq!(
+        first.list_subscriptions().await.unwrap()[0].title,
+        "fixture"
+    );
+
+    fixture.data.behavior.store(2, Ordering::SeqCst);
+    let video_limit = first.get_videos(CHANNEL).await.unwrap_err();
+    assert_eq!(video_limit.code, "LIST_RATE_LIMIT");
+    assert_eq!(
+        first.list_subscriptions().await.unwrap()[0].title,
+        "fixture"
+    );
+
+    fixture.data.subscription_mode.store(3, Ordering::SeqCst);
+    let limit = first.list_subscriptions().await.unwrap_err();
+    assert_eq!(limit.status, Some(403));
+    assert!(limit.retry_at.unwrap() < Utc::now() + TimeDelta::seconds(13));
+    assert_eq!(
+        rotated.get_account_quota().await.unwrap_err().retry_at,
+        limit.retry_at
+    );
+    assert!(other.list_subscriptions().await.unwrap().is_empty());
+
+    let calls = fixture.data.calls.lock().unwrap();
+    assert!(!calls.iter().any(|call| call.path == "/v1/usage"));
+    let validators: Vec<_> = calls
+        .iter()
+        .filter(|call| call.path == "/v1/subscriptions")
+        .map(|call| call.etag.as_deref())
+        .collect();
+    assert_eq!(
+        validators,
+        [
+            None,
+            None,
+            Some("W/\"subscriptions-v1\""),
+            Some("W/\"subscriptions-v1\""),
+            None,
+            Some("W/\"subscriptions-v2\""),
+            None,
+            None,
+            None,
+            None,
+        ]
+    );
 }
 
 fn list_response(headers: &HeaderMap, channel: &str, version: usize) -> Response {
@@ -430,6 +570,9 @@ async fn watch(
     if data.behavior.load(Ordering::SeqCst) == 5 {
         return upgrade.on_upgrade(move |socket| filtered_watch(data, socket));
     }
+    if data.behavior.load(Ordering::SeqCst) == 6 {
+        return upgrade.on_upgrade(move |socket| rebuilding_watch(data, socket));
+    }
     upgrade.on_upgrade(move |mut socket| async move {
         let resume = read_json(&mut socket).await;
         let first = {
@@ -468,6 +611,118 @@ async fn watch(
         data.acks.lock().unwrap().push(ack);
         while socket.recv().await.is_some_and(|message| message.is_ok()) {}
     })
+}
+
+async fn rebuilding_watch(data: Arc<StateData>, mut socket: WebSocket) {
+    let resume = read_json(&mut socket).await;
+    let connection = {
+        let mut resumes = data.resumes.lock().unwrap();
+        resumes.push(resume);
+        resumes.len()
+    };
+    match connection {
+        1 => {
+            send_json(&mut socket, json!({"type": "ready", "cursor": "expired"})).await;
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+        2 => {
+            send_json(&mut socket, json!({"type": "resume_unavailable"})).await;
+            return;
+        }
+        4 => *data.rebuilt_resume.lock().unwrap() = Some(Instant::now()),
+        _ => {}
+    }
+    send_json(&mut socket, json!({"type": "ready", "cursor": "anchor"})).await;
+    send_json(
+        &mut socket,
+        json!({
+            "type": "event", "cursor": "recovered",
+            "event": {
+                "type": "video.published", "channel_id": CHANNEL, "event_id": "recovered-event",
+                "observed_at": Utc::now(), "video_id": "synthetic", "published_at": Utc::now()
+            }
+        }),
+    )
+    .await;
+    if connection == 3 {
+        while data.rebuild_retry.lock().unwrap().is_none() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(Duration::from_millis(250)).await;
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+    let ack = read_json(&mut socket).await;
+    data.acks.lock().unwrap().push(ack);
+    while socket.recv().await.is_some_and(|message| message.is_ok()) {}
+}
+
+#[tokio::test]
+async fn rebuilding_resumes_the_same_anchor_during_the_minute_cooldown() {
+    let fixture = Fixture::start().await;
+    fixture.data.behavior.store(6, Ordering::SeqCst);
+    fixture.data.subscription_mode.store(1, Ordering::SeqCst);
+    let client = fixture.client(KEY, 100.0, Duration::from_millis(1250));
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let captured = delivered.clone();
+    let watch = client.watch(move |event| {
+        captured.lock().unwrap().push(event.event_id);
+        async { Ok::<(), ()>(()) }
+    });
+    let confirmed = async {
+        while fixture.data.acks.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            result = watch => panic!("watch ended: {result:?}"),
+            () = confirmed => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*delivered.lock().unwrap(), ["recovered-event"]);
+    assert_eq!(
+        fixture.data.acks.lock().unwrap().as_slice(),
+        [json!({"type": "ack", "cursor": "recovered"})]
+    );
+    let resumes: Vec<_> = fixture
+        .data
+        .resumes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|frame| frame["cursor"].clone())
+        .collect();
+    assert_eq!(
+        resumes,
+        [Value::Null, json!("expired"), Value::Null, json!("anchor")]
+    );
+    let retry_at = fixture.data.rebuild_retry.lock().unwrap().unwrap();
+    assert!(fixture.data.rebuilt_resume.lock().unwrap().unwrap() < retry_at);
+    let calls = fixture.data.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.path == "/v1/subscriptions")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.path == format!("/v1/channels/{CHANNEL}/videos"))
+            .count(),
+        1
+    );
+    let other: Vec<_> = calls
+        .iter()
+        .filter(|call| call.path == format!("/v1/channels/{OTHER_CHANNEL}/videos"))
+        .collect();
+    assert_eq!(other.len(), 2);
+    assert!(other[1].arrived >= retry_at);
 }
 
 async fn send_json(socket: &mut WebSocket, value: Value) {

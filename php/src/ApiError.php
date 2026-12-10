@@ -11,6 +11,7 @@ final class ApiError extends \RuntimeException
         public readonly ?int $status = null,
         public readonly ?float $retryAt = null,
         public readonly ?string $registrationUrl = null,
+        public readonly ?string $rateLimitScope = null,
     ) {
         parent::__construct($errorCode);
     }

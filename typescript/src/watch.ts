@@ -229,19 +229,52 @@ function eventFrame(body: JsonObject, enabledAfter: EventBoundaries | undefined)
   }
 }
 
-async function rebuild(options: WatchOptions, anchor: string, connectionSignal: AbortSignal): Promise<void> {
+interface RebuildProgress {
+  anchor?: string;
+  channels?: readonly Subscription[];
+  completed: Set<string>;
+}
+
+function resetRebuild(progress: RebuildProgress, anchor?: string): void {
+  progress.anchor = anchor;
+  progress.channels = undefined;
+  progress.completed.clear();
+}
+
+async function retryMinute<T>(signal: AbortSignal, fetch: () => Promise<T>): Promise<T> {
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      return await fetch();
+    } catch (error) {
+      const retry = error instanceof UtuNotiError && error.rate_limit_scope === "account_minute"
+        ? utcTimestamp(error.retry_at) : undefined;
+      if (retry === undefined) throw error;
+      await delay(retry - Date.now(), signal);
+    }
+  }
+}
+
+async function rebuild(
+  options: WatchOptions, anchor: string, connectionSignal: AbortSignal, progress: RebuildProgress,
+): Promise<void> {
   const group = new AbortController();
   const signal = AbortSignal.any([connectionSignal, group.signal]);
-  await delay(Math.random() * 5000, signal);
-  const subscriptions = await options.listSubscriptions(signal);
-  const refills = subscriptions.map(async ({ channel_id }) => {
-    const result = await options.refill(channel_id, signal);
+  if (progress.anchor !== anchor) {
+    resetRebuild(progress, anchor);
+    await delay(Math.random() * 5000, signal);
+  }
+  progress.channels ??= await retryMinute(signal, () => options.listSubscriptions(signal));
+  const refills = progress.channels.filter(({ channel_id }) => !progress.completed.has(channel_id)).map(async ({ channel_id }) => {
+    const result = await retryMinute(signal, () => options.refill(channel_id, signal));
     if ("code" in result) throw new Reconnect(utcTimestamp(result.retry_at));
+    progress.completed.add(channel_id);
   });
   try {
     await Promise.all(refills);
     signal.throwIfAborted();
     await options.storage.call("setStream", options.identity, { cursor: anchor, rebuilding: false, anchor: null });
+    resetRebuild(progress);
   } finally {
     group.abort();
     await Promise.allSettled(refills);
@@ -249,7 +282,7 @@ async function rebuild(options: WatchOptions, anchor: string, connectionSignal: 
 }
 
 async function connected(
-  options: WatchOptions, socket: SocketSession, enabledAfter: EventBoundaries | undefined,
+  options: WatchOptions, socket: SocketSession, enabledAfter: EventBoundaries | undefined, progress: RebuildProgress,
 ): Promise<void> {
   const { storage, identity, signal } = options;
   const state = await storage.call("stream", identity);
@@ -263,6 +296,7 @@ async function connected(
     hello.dispose();
   }
   if (frame.type === "resume_unavailable") {
+    resetRebuild(progress);
     await storage.call("setStream", identity, { cursor: null, rebuilding: true, anchor: null });
     throw new Reconnect();
   }
@@ -271,7 +305,7 @@ async function connected(
     ? { cursor: null, rebuilding: true, anchor: ready }
     : { cursor: ready, rebuilding: false, anchor: null };
   await storage.call("setStream", identity, nextState);
-  if (state.rebuilding) await rebuild(options, ready, AbortSignal.any([signal, socket.ended]));
+  if (state.rebuilding) await rebuild(options, ready, AbortSignal.any([signal, socket.ended]), progress);
 
   for (;;) {
     const { cursor, notification, deliver } = eventFrame(await socket.next(signal), enabledAfter);
@@ -322,13 +356,14 @@ export async function receiveNotifications(options: WatchOptions): Promise<void>
       }
     }
     let attempt = 0;
+    const progress: RebuildProgress = { completed: new Set() };
     while (!signal.aborted) {
       let socket: SocketSession | undefined;
       let retryAt: number | undefined;
       const started = performance.now();
       try {
         socket = await openSocket(options);
-        await connected(options, socket, selection?.enabledAfter);
+        await connected(options, socket, selection?.enabledAfter, progress);
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof UtuNotiError && error.status === 401) options.invalidate(error);

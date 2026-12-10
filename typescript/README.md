@@ -4,7 +4,7 @@ Use a utu-noti API key to find recent videos, manage followed channels, and rece
 
 ## Installation and configuration
 
-Download the archive from the [utu-noti Cloud SDK v0.3.1 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.1), then run `npm install ./utunoti-0.3.1.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
+Download the archive from the [utu-noti Cloud SDK v0.3.2 release](https://github.com/utu-noti/utunoti-sdk/releases/tag/v0.3.2), then run `npm install ./utunoti-0.3.2.tgz`. To work from source with a compatible local Core, run `npm ci`, `npm test`, and `npm pack` in this directory.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -42,6 +42,8 @@ try {
 - `getVideos()` uses the local cache after the service verifies the account. The SDK revalidates with an ETag after soft expiry and fetches a fresh list at hard expiry. Empty lists are valid.
 - Network requests, retries, and WebSocket handshakes wait for a dispatch slot. Within one Node.js thread, clients with the same verified service environment and account share a schedule based on the lowest rate configured by those clients. The service enforces quotas across processes.
 - Pass `{ signal: controller.signal }` to cancel an operation. `timeoutMs` defaults to 30 seconds and covers queuing and retries. `connectTimeoutMs` defaults to five seconds. Both constructor options use milliseconds.
+- `listSubscriptions()` checks the service each time, using a private ETag and an in-memory snapshot for the verified credential. A 304 response reuses the snapshot. Both 200 and 304 use one of the account's 10 requests per rolling 60 seconds and leave the video-list quota unchanged.
+- `requestsPerSecond` paces request starts on the client. The rolling minute limit applies across the account's API keys and applicable MCP operations. When a 403 `LIST_RATE_LIMIT` reports `rate_limit_scope` as `account_minute`, eligible requests share its cooldown. An operation with too little time left returns the limit and its retry time. The video-list quota has a separate reset time. A watch keeps its WebSocket active while snapshot requests wait for the account's retry time.
 - `UtuNotiError` exposes `code`, `status`, `retry_at`, and `registration_url`. Cancellation propagates the caller's `signal.reason`. The SDK retries safe reads within the remaining deadline according to the server's guidance. It sends each subscribe or unsubscribe request once.
 
 ## Paged video catalogs

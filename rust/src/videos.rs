@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::storage::{CacheEntry, CacheKey, Snapshot};
-use crate::transport::{Response, after, http_date, jitter, retry_delay, timestamp, wait};
+use crate::transport::{
+    Response, after, http_date, jitter, retry_delay, timestamp, valid_etag, wait, weak_validator,
+};
 use crate::{
     Client, RefreshPending, Session, Video, VideoChangeOperation, VideoChanges, VideoList,
     VideoPage, VideoPageResult, Videos, revoked,
@@ -198,7 +200,10 @@ impl Client {
                     }
                     _ => {
                         let mut error = self.problem(&response, session);
-                        if error.status == Some(403) && error.code == "LIST_RATE_LIMIT" {
+                        if error.status == Some(403)
+                            && error.code == "LIST_RATE_LIMIT"
+                            && !response.account_minute_limited(&error)
+                        {
                             let retry = error
                                 .retry_at
                                 .unwrap_or_else(|| Utc::now() + TimeDelta::milliseconds(500));
@@ -266,7 +271,10 @@ impl Client {
     ) -> Result<(Response, Option<String>)> {
         let transport = &self.0.transport;
         loop {
-            if let Err(error) = check_list_gate(session) {
+            if let Err(error) = session
+                .check_minute_gate()
+                .and_then(|()| check_list_gate(session))
+            {
                 if !wait(retry_delay(error.retry_at.unwrap()), deadline).await {
                     return Err(error);
                 }
@@ -287,6 +295,7 @@ impl Client {
                 .pacer
                 .acquire_checked(transport.interval, deadline, || {
                     session.guard()?;
+                    session.check_minute_gate()?;
                     check_list_gate(session)
                 })
                 .await;
@@ -437,17 +446,6 @@ fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
         .headers
         .get(name)
         .and_then(|value| value.to_str().ok())
-}
-
-fn weak_validator(etag: &str) -> &str {
-    etag.strip_prefix("W/").unwrap_or(etag)
-}
-
-fn valid_etag(etag: &str) -> bool {
-    weak_validator(etag)
-        .strip_prefix('"')
-        .and_then(|etag| etag.strip_suffix('"'))
-        .is_some_and(|etag| etag.bytes().all(|byte| matches!(byte, 0x21 | 0x23..=0x7e)))
 }
 
 fn cache_policy(response: &Response, hard: i64) -> (i64, bool) {

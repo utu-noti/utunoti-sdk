@@ -76,6 +76,7 @@ type Error struct {
 	Code            string
 	Status          int
 	RetryAt         time.Time
+	RateLimitScope  string
 	RegistrationURL string
 }
 

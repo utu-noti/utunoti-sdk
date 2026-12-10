@@ -59,10 +59,10 @@ func (c *Client) refresh(ctx context.Context, auth *authorization, channel strin
 		if !unconditional && state.entry.Hard.After(c.clock()) {
 			etag = state.entry.ETag
 		}
-		if throttled := gate.listLimit(); throttled.err != nil {
+		if throttled := gate.videoLimit(); throttled.err != nil {
 			pending(throttled)
 		}
-		resp, problem := c.request(ctx, gate, true, background, http.MethodGet, "/v1/channels/"+channel+"/videos", nil, etag)
+		resp, problem := c.request(ctx, gate, videoListRequest, background, http.MethodGet, "/v1/channels/"+channel+"/videos", nil, etag)
 		if problem == nil {
 			switch resp.status {
 			case 200:
@@ -101,11 +101,11 @@ func (c *Client) refresh(ctx context.Context, auth *authorization, channel strin
 				problem = waiting
 			default:
 				status := c.reject(auth, c.problem(resp))
-				if status.Status == 403 && status.Code == "LIST_RATE_LIMIT" {
+				if status.Status == 403 && status.Code == "LIST_RATE_LIMIT" && status.RateLimitScope == "" {
 					if status.RetryAt.IsZero() {
 						status.RetryAt = c.clock().Add(c.backoff(0)).UTC()
 					}
-					gate.deferUntil(time.Now().Add(status.RetryAt.Sub(c.clock())), status.RetryAt)
+					gate.deferUntil(videoListRequest, time.Now().Add(status.RetryAt.Sub(c.clock())), status.RetryAt)
 				}
 				problem = status
 			}

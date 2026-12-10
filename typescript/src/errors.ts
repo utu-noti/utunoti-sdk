@@ -6,7 +6,7 @@ const messages: Record<string, string> = {
   INVALID_ARGUMENT: "Check the channel ID, handle, URL, or handler.",
   SUBSCRIPTION_REQUIRED: "Check the account's plan in utu-noti.",
   SUBSCRIPTION_LIMIT: "The account has reached its channel subscription limit.",
-  LIST_RATE_LIMIT: "The account has reached its video list quota.",
+  LIST_RATE_LIMIT: "The account has reached a request limit.",
   WS_CONNECTION_LIMIT: "The account has reached its notification connection limit.",
   CHANNEL_NOT_FOUND: "The channel could not be found.",
   SERVICE_UNAVAILABLE: "The utu-noti service is temporarily unavailable.",
@@ -26,6 +26,7 @@ export interface UtuNotiErrorDetails {
   status?: number;
   retry_at?: string;
   registration_url?: string;
+  rate_limit_scope?: string;
 }
 
 export class UtuNotiError extends Error {
@@ -33,6 +34,7 @@ export class UtuNotiError extends Error {
   readonly status?: number;
   readonly retry_at?: string;
   readonly registration_url?: string;
+  readonly rate_limit_scope?: string;
 
   constructor(code: string, details: UtuNotiErrorDetails = {}) {
     super(Object.hasOwn(messages, code) ? messages[code] : messages.HTTP_ERROR);
@@ -41,5 +43,6 @@ export class UtuNotiError extends Error {
     this.status = details.status;
     this.retry_at = details.retry_at;
     this.registration_url = details.registration_url;
+    this.rate_limit_scope = details.rate_limit_scope;
   }
 }
